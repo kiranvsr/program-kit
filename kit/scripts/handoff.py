@@ -50,6 +50,7 @@ import cost as cost_module
 import ctlstate
 import ext
 import feedback as feedback_module
+import lessons as lessons_module
 import rulings as rulings_module
 import status as status_module
 import trace as trace_module
@@ -188,6 +189,9 @@ def render(root: Path, main: str = "main") -> str:
     feedback_line = feedback_module.handoff_line(root)  # 0.6.0: only with program/beta-feedback.md
     if feedback_line:
         now.append(_line(feedback_line))
+    lessons_active = len(lessons_module.active(root))
+    if lessons_active:
+        now.append(f"Lessons: {lessons_active} active")
     now += [_line(line) for line in ext.handoff_lines(root)]  # 0.7.0: the extensions' lines, after the kit's
     closed = [item for item in reversed(state["adhoc"]) if item["state"] == "closed"]
     closed_lines = [_line(f"{item['id']} {item['title']} ("

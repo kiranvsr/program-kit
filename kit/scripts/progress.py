@@ -231,7 +231,8 @@ def ready_lines(found: dict) -> list[str]:
 
 HANDOFF = "program/HANDOFF.md"
 BOOKKEEPING = ("program/HANDOFF.md", "program/rulings.md", "program/costs.jsonl", "program/controller-state.json",
-               "program/beta-feedback.md")  # committed with the docs when the pass leaves them changed
+               "program/beta-feedback.md", "program/lessons.jsonl")
+# BOOKKEEPING files are committed with the docs when the pass leaves them changed
 NOT_SET_UP = ("pk progress needs the progress section of program/checks.yaml: docs (the hand-kept progress "
               "documents) and state (the paths whose commits change the program's state), and optionally history "
               "(doc and heading for --history) and scan (argv lists run over copies before a commit); "
