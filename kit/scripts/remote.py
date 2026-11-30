@@ -8,8 +8,9 @@
                    [-- extra pk gate handback args]
     pk remote plants <ID> (--rows ID,... | --all-pending) [--chunk-seconds N [--per-row-seconds S]
                      [--chunk K/M | --plan]] [--rejudge] [--lane L|auto] [--host VAR] [--size S|any] [--force-main]
-                     [--dry-run]
-    pk remote run [--lane L|auto] [--host VAR] [--size S|any] [--get PATH]... [--force-main] [--dry-run] <owner>
+                     [--preflight | --no-preflight] [--dry-run]
+    pk remote run [--lane L|auto] [--host VAR] [--size S|any] [--get PATH]... [--force-main]
+                  [--preflight | --no-preflight] [--dry-run] <owner>
                   -- <command> ...
     pk remote log <ID> [--host VAR] [--lane L] [--file NAME] [--grep PATTERN | --tail N | --copy DEST]
 
@@ -220,7 +221,7 @@ def _doctor(value) -> dict | None:
     free = value.get("min_free_gb")
     if free is not None:
         if not (isinstance(free, int) and not isinstance(free, bool) and free >= 1):
-            raise KitError("checks.yaml: remote.doctor.min_free_gb must be a whole number of GB, 1 or more")
+            raise KitError("checks.yaml: remote.doctor.min_free_gb must be a whole number of GiB, 1 or more")
         out["min_free_gb"] = free
     before = value.get("before_steps")
     if before is not None:
@@ -1200,8 +1201,8 @@ if [ "${minfree:-0}" -gt 0 ]; then
   kb=$(df -Pk "$base" 2>/dev/null | awk 'NR==2 {print $4}')
   case "$kb" in ''|*[!0-9]*) echo "problem free space of $base is unknown (df failed)" ;;
     *) gb=$((kb / 1048576))
-       if [ "$gb" -ge "$minfree" ]; then echo "ok free space $gb GB"
-       else echo "problem free space $gb GB is below min_free_gb $minfree"; fi ;;
+       if [ "$gb" -ge "$minfree" ]; then echo "ok free space $gb GiB"
+       else echo "problem free space $gb GiB is below min_free_gb $minfree"; fi ;;
   esac
 fi
 case "${DOCKER_HOST:-}" in
@@ -1225,18 +1226,24 @@ pk_tool() {
   shown=$1; remedy=$2; shift 2
   for l in $lanes; do
     [ -d "$base/$l" ] || continue
+    flag="${TMPDIR:-/tmp}/pk-tool-$$-$l"; rm -f "$flag"
     if [ -n "$have_timeout" ]; then
-      (cd "$base/$l" && timeout "$secs" "$@") >/dev/null 2>&1 </dev/null; c=$?
+      (cd "$base/$l" && timeout -k 5 "$secs" "$@") >/dev/null 2>&1 </dev/null; c=$?
     else
+      set -m 2>/dev/null  # each background job leads its own process group, so the whole tool can be killed
       (cd "$base/$l" && exec "$@") >/dev/null 2>&1 </dev/null & p=$!
-      (sleep "$secs"; kill "$p") >/dev/null 2>&1 & w=$!
-      wait "$p" 2>/dev/null; c=$?; kill "$w" 2>/dev/null; wait "$w" 2>/dev/null
-      [ "$c" = 143 ] && c=124
+      (sleep "$secs"; : >"$flag"; kill -s TERM -- "-$p" 2>/dev/null || kill -s TERM "$p"
+       sleep 5; kill -s KILL -- "-$p" 2>/dev/null || kill -s KILL "$p") >/dev/null 2>&1 & w=$!
+      set +m 2>/dev/null
+      wait "$p" 2>/dev/null; c=$?
+      kill -s KILL -- "-$w" 2>/dev/null || kill -s KILL "$w" 2>/dev/null; wait "$w" 2>/dev/null
+      [ -e "$flag" ] && c=124
     fi
+    rm -f "$flag"
     fix=; [ -n "$remedy" ] && fix=" — fix: $remedy"
-    if [ "$c" = 0 ]; then echo "ok lane $l: $shown"
-    elif [ "$c" = 124 ]; then echo "problem lane $l: $shown timed out after $secs s$fix"
-    else echo "problem lane $l: $shown exited $c$fix"; fi
+    if [ "$c" = 0 ]; then printf '%s\n' "ok lane $l: $shown"
+    elif [ "$c" = 124 ]; then printf '%s\n' "problem lane $l: $shown timed out after $secs s$fix"
+    else printf '%s\n' "problem lane $l: $shown exited $c$fix"; fi
   done
 }
 """

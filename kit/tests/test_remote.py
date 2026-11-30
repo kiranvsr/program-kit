@@ -1071,20 +1071,67 @@ class Preflight(TwoHosts):
         self.assertIn("host PK_A: ok lane big: ", result.stdout)
         self.assertNotIn("install python", result.stdout)
 
+    def without_timeout(self):
+        """The doctor script as a host without a `timeout` command runs it (the watcher branch)."""
+        from unittest import mock
+        line = "command -v timeout >/dev/null 2>&1 && have_timeout=1 || have_timeout="
+        self.assertIn(line, remote._TOOLS)
+        return mock.patch.object(remote, "_TOOLS", remote._TOOLS.replace(line, "have_timeout="))
+
     def test_tool_probe_that_sleeps_reports_timed_out(self):
         from unittest import mock
         settings, host = self.doctor_on(tools=[{"argv": ["sleep", "20"], "remedy": "stop sleeping"}])
-        with mock.patch.object(remote, "TOOL_SECONDS", 1):
+        with mock.patch.object(remote, "TOOL_SECONDS", 1), self.without_timeout():
             started = time.monotonic()
             problems = remote.preflight(host, "big")
         self.assertLess(time.monotonic() - started, 15)
         self.assertEqual(problems, ["lane big: sleep 20 timed out after 1 s \u2014 fix: stop sleeping"])
 
+    def test_probe_that_ignores_term_is_killed_in_its_group(self):
+        from unittest import mock
+        tool = ["sh", "-c", "trap '' TERM; sleep 30; sleep 30"]
+        settings, host = self.doctor_on(tools=[{"argv": tool}])
+        with mock.patch.object(remote, "TOOL_SECONDS", 1), self.without_timeout():
+            started = time.monotonic()
+            problems = remote.preflight(host, "big")
+        self.assertLess(time.monotonic() - started, 20)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("timed out after 1 s", problems[0])
+
+    def test_a_tools_own_exit_143_is_not_a_timeout(self):
+        settings, host = self.doctor_on(tools=[{"argv": ["sh", "-c", "exit 143"]}])
+        with self.without_timeout():
+            problems = remote.preflight(host, "big")
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("exited 143", problems[0])
+        self.assertNotIn("timed out", problems[0])
+
+    def test_the_timeout_branch_uses_timeout_with_a_kill_grace(self):
+        from unittest import mock
+        (self.bin / "timeout").write_text(
+            '#!/bin/sh\necho "$*" >> "$FAKE_TIMEOUT_LOG"\n[ "$1" = -k ] && shift 2\ns=$1; shift\n"$@" & p=$!\n'
+            '(sleep "$s"; kill $p) >/dev/null 2>&1 & w=$!\nwait $p; c=$?; kill $w 2>/dev/null\n'
+            '[ $c = 143 ] && exit 124\nexit $c\n')
+        (self.bin / "timeout").chmod(0o755)
+        log = self.base / "timeout.log"
+        self.env["FAKE_TIMEOUT_LOG"] = str(log)
+        settings, host = self.doctor_on(tools=[{"argv": ["sleep", "20"], "remedy": "stop"},
+                                               {"argv": [PY, "--version"]}])
+        with mock.patch.object(remote, "TOOL_SECONDS", 1):
+            problems = remote.preflight(host, "big")
+        self.assertEqual(problems, ["lane big: sleep 20 timed out after 1 s \u2014 fix: stop"])
+        self.assertIn("-k 5 1 sleep 20", log.read_text())
+
+    def test_backslashes_in_a_remedy_and_argv_stay_literal(self):
+        settings, host = self.doctor_on(tools=[{"argv": ["no-such-tool-xyz", "a\\nb"], "remedy": "C:\\new\\table"}])
+        self.assertEqual(remote.preflight(host, "big"),
+                         ["lane big: no-such-tool-xyz 'a\\nb' exited 127 \u2014 fix: C:\\new\\table"])
+
     def test_min_free_gb_problem(self):
         settings, host = self.doctor_on(min_free_gb=999999)
         problems = remote.preflight(host, "big")
         self.assertEqual(len(problems), 1, problems)
-        self.assertRegex(problems[0], r"^free space \d+ GB is below min_free_gb 999999")
+        self.assertRegex(problems[0], r"^free space \d+ GiB is below min_free_gb 999999")
         settings, host = self.doctor_on(min_free_gb=1)
         self.assertEqual(remote.preflight(host, "big"), [])
 
@@ -1120,6 +1167,7 @@ class Preflight(TwoHosts):
         before = self.refs()
         result = self.pk("gate", TASK, "--host", "PK_A", "--lane", "big", "--no-preflight")
         self.assertNotEqual(sh(self.homes / "alpha-host" / "lanes" / "repo.git", "git", "for-each-ref"), before)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)  # the lane ran the gate (it refused the stub task)
         self.assertNotIn("preflight", result.stderr)
 
     def test_preflight_flag_forces_it_and_run_stops_too(self):
