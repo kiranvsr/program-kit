@@ -34,8 +34,16 @@ RESUME_THRESHOLD = 3
 _KEYS = ("at", "task", "role", "agent", "model", "tokens", "tool_calls", "seconds", "resume")
 _TEXT = ("at", "task", "role", "agent", "model")
 _NUMBERS = ("tokens", "tool_calls", "seconds")
+ROLES = ("controller", "spec_author", "lens", "challenger", "spec_qa", "implementer", "qa", "fixer", "reviewer")
+ALIASES = {"spec": "spec_author", "spec_fixer": "fixer"}
 CATEGORY = re.compile(r"[a-z][a-z0-9-]*")  # one lower-case word: research, ops, ...
 ITEM = re.compile(r"[A-Za-z0-9][\w.-]*")  # one token: RI-07, W-1, ...
+
+
+def canonical_role(role: str) -> str:
+    """`role` as the kit spells it: lower case, dashes as underscores, an alias mapped (0.8.0)."""
+    word = " ".join(str(role).split()).lower().replace("-", "_")
+    return ALIASES.get(word, word)
 
 
 def _word(value: str, what: str) -> str:

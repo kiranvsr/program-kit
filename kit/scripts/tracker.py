@@ -34,7 +34,8 @@ import rulings as rulings_module
 import status as status_module
 from common import KitError, PRIMARY_BRANCH, Refusal, find_root, git, read_yaml, run_argv, utc_now
 
-RECORD_FILES = ("program/rulings.md", ctlstate.STATE_FILE, "program/HANDOFF.md", "program/costs.jsonl")
+RECORD_FILES = ("program/rulings.md", ctlstate.STATE_FILE, "program/HANDOFF.md", "program/costs.jsonl",
+                "program/lessons.jsonl")
 NOW_CHARS = 200
 SUBJECT_CHARS = 72
 

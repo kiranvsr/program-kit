@@ -53,7 +53,7 @@ from common import (KitError, PRIMARY_BRANCH, Refusal, find_root, git, read_json
 MAIN = PRIMARY_BRANCH
 ROUND_NAME = re.compile(r"[a-z0-9][a-z0-9-]*\Z")
 CONTROLLER_FILES = ("program/HANDOFF.md", ctlstate.STATE_FILE, "program/rulings.md", "program/costs.jsonl",
-                    "program/progress.md")
+                    "program/progress.md", "program/lessons.jsonl")
 CONTROLLER_DIRS = ("program/claims/", "program/rounds/")
 SUITE = ("build", "compile_check", "test", "scan", "extra_gate")
 
@@ -531,7 +531,8 @@ def merge(root: Path, task_id: str, inspected: str | None = None, round_name: st
             lines.append(f"kept logs: removed {removed} file(s) of {task_id}")
     except (OSError, ValueError, KitError) as exc:
         lines.append(f"kept logs: not removed ({gate._show(exc)})")
-    wrote = ["program/HANDOFF.md", ctlstate.STATE_FILE, "program/costs.jsonl", "program/rulings.md"]
+    wrote = ["program/HANDOFF.md", ctlstate.STATE_FILE, "program/costs.jsonl", "program/rulings.md",
+             "program/lessons.jsonl"]
     problems = []
     if meta["tier"] == "light":
         try:
