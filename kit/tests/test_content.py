@@ -391,10 +391,11 @@ READING = {
 }
 # What the same roles had to read in 0.2.0: three rule files (14.1 KB) and, for the controller, all four briefs,
 # the start and execute playbooks and the hand-off playbook. The 0.3.0 sets must stay under these, except as noted.
-READING_0_2_KB = {"Controller or successor": 55.7, "Implementer, full or standard tier": 19.6,
+READING_0_2_KB = {"Controller or successor": 55.7, "Implementer, full or standard tier": 20.1,
                   "Implementer, light tier": 19.6, "QA": 21.5, "Spec QA": 17.9}
 # The controller's ceiling is 55.7, not the 54.7 of 0.2.0: 0.8.0 raised it by 1 KB for the lessons register, the gate
 # outcome classes and blind spec QA, which the controller reads in its brief and the execute playbook.
+# The full or standard implementer's ceiling is 20.1, not 19.6: 0.8.0 added the red-first report line (KF-85).
 # QA's ceiling is 21.5, not the 20.0 of 0.2.0: working rule W12 added a paragraph to part 2, which QA reads (20.5), and
 # 0.8.0 added the resumed-test line to the QA brief (KF-80).
 
@@ -416,6 +417,32 @@ class RuleFilePointerTests(unittest.TestCase):
         self.assertEqual(sorted(named), sorted(RULES))  # both are pointed at, and nothing else is
         for name, path in named.items():
             self.assertTrue((RULES_DIR / name).is_file(), f"{path} points to kit/rules/{name}, which does not exist")
+
+
+class RisksAndRedRunTests(unittest.TestCase):
+    """KF-85: the implementer is told the task's risks and shows the first failing run of its new tests."""
+
+    def test_implementer_report_has_red_first(self):
+        report = read(BRIEF_DIR / "implementer.md").split("## Report shape", 1)[1].split("```")[1]
+        lines = report.strip().splitlines()
+        headings = [line.split()[1] for line in lines if line.startswith("## ")]
+        self.assertIn("Red", report)
+        self.assertIn("## Red first", report)
+        index = next(i for i, line in enumerate(lines) if line.startswith("## Red first"))
+        self.assertTrue(lines[index - 1].startswith("## Commands"))
+        self.assertLess(len(lines), 25)
+        self.assertTrue(headings)
+
+    def test_qa_brief_checks_red_first(self):
+        text = read(BRIEF_DIR / "qa.md")
+        self.assertIn("`## Red first`", text)
+        self.assertRegex(text, r"missing or empty while the task adds tests")
+
+    def test_controller_and_execute_dispatch_carry_risks(self):
+        for path in (BRIEF_DIR / "controller.md", PLAYBOOK_DIR / "08_execute.md"):
+            text = read(path)
+            self.assertIn("`Risks:`", text, path.name)
+            self.assertIn("Review Focus", text, path.name)
 
 
 class ReadingSizeTests(unittest.TestCase):

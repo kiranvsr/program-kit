@@ -36,6 +36,7 @@ The file your dispatch names (step 7). Fixed headings, under 25 lines:
 ## Commits         the commit you hand back
 ## Checks          the last lines of check-tree and the merge check, verbatim
 ## Commands        each command of the definition with its exit code
+## Red first      the first failing run of the new tests: command and failing line, before the code that passes them; "none (no new test)" if none
 ## Failure modes   SPEC row -> test name, one line each
 ## Planted bugs    id, builds, killed
 ## Deviations      what, and the precedent cited
