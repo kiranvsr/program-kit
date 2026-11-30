@@ -217,6 +217,10 @@ def render(root: Path, main: str = "main") -> str:
     rulings_heading, ruling_lines = _ruling_lines(root)
     over = [_line(line) for line in cost_module.flagged_lines(root)]
     interview_lines = _interview_lines(root)
+    try:
+        missing = len(cost_module.missing_lines(root))  # opt-in: 0 without cost.check_since
+    except KitError:
+        missing = 0  # a checks.yaml that does not read is `pk cost check`'s to refuse, not the hand-off's
 
     def tasks(table: dict[str, str]) -> list[str]:
         return [f"{_line(task)}: {_line(text)}" for task, text in sorted(table.items())]
@@ -230,6 +234,7 @@ def render(root: Path, main: str = "main") -> str:
              *[f"- {name}: {number}" + (f" ({by_tier})" if name == "done" and number else "")
                for name, number in counts.items()],
              *([f"- not in register: {', '.join(_line(t) for t in unregistered)}"] if unregistered else []), "",
+             *([f"Cost rows missing: {missing} task(s) (pk cost check)", ""] if missing else []),
              f"#### Branches not merged into {main}", *_bullets(branches), "",
              WORKTREES_HEADING, *_bullets(trees), "",
              "#### Queued", *_bullets(tasks(state["queued"])), "",

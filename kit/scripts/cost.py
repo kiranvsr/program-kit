@@ -22,11 +22,14 @@ task counts towards the threshold from zero. `pk cost add` still refuses an unkn
 from __future__ import annotations
 
 import argparse
+import copy
+import datetime
 import json
 import re
+import sys
 from pathlib import Path
 
-from common import KitError, find_root, read_text, utc_now
+from common import KitError, find_root, read_text, read_yaml, utc_now
 
 COST_FILE = "program/costs.jsonl"
 TOKEN_THRESHOLD = 400_000
@@ -37,6 +40,9 @@ _NUMBERS = ("tokens", "tool_calls", "seconds")
 ROLES = ("controller", "spec_author", "lens", "challenger", "spec_qa", "implementer", "qa", "fixer", "reviewer")
 ALIASES = {"spec": "spec_author", "spec_fixer": "fixer"}
 CATEGORY = re.compile(r"[a-z][a-z0-9-]*")  # one lower-case word: research, ops, ...
+DEFAULT_EXPECTED = {"full": {"spec_author": 1, "lens": 2, "spec_qa": 1, "implementer": 1, "qa": 1},
+                    "standard": {"spec_author": 1, "spec_qa": 1, "implementer": 1, "qa": 1},
+                    "fast": {"implementer": 1, "qa": 1}, "light": {"implementer": 1}}  # minimum rows per role (0.8.0)
 ITEM = re.compile(r"[A-Za-z0-9][\w.-]*")  # one token: RI-07, W-1, ...
 
 
@@ -44,6 +50,105 @@ def canonical_role(role: str) -> str:
     """`role` as the kit spells it: lower case, dashes as underscores, an alias mapped (0.8.0)."""
     word = " ".join(str(role).split()).lower().replace("-", "_")
     return ALIASES.get(word, word)
+
+
+def parse_config(value) -> dict:
+    """The `cost` section of checks.yaml (0.8.0, KF-82): {check_since: "YYYY-MM-DD" or None, expected: {tier: {role:
+    minimum rows}}}. `expected` overrides the defaults per tier (full, standard, fast for the standard fast path,
+    light); a role outside ROLES, a count below 1 and a malformed date are refused by name."""
+    if value is None:
+        value = {}
+    if not isinstance(value, dict):
+        raise KitError("checks.yaml: cost must be a mapping")
+    unknown = sorted(str(key) for key in value if key not in ("check_since", "expected"))
+    if unknown:
+        raise KitError(f"checks.yaml: cost: unknown key {', '.join(unknown)} (expected check_since, expected)")
+    since = value.get("check_since")
+    if since is not None:
+        try:
+            ok = isinstance(since, str) and re.fullmatch(r"\d{4}-\d\d-\d\d", since) and datetime.date.fromisoformat(since)
+        except ValueError:
+            ok = False
+        if not ok:
+            raise KitError(f"checks.yaml: cost.check_since must be a date written YYYY-MM-DD, not {since!r}")
+    expected = copy.deepcopy(DEFAULT_EXPECTED)
+    given = value.get("expected")
+    if given is not None and not isinstance(given, dict):
+        raise KitError("checks.yaml: cost.expected must be a mapping of tier to {role: rows}")
+    for tier, roles in (given or {}).items():
+        if tier not in DEFAULT_EXPECTED:
+            raise KitError(f"checks.yaml: cost.expected: unknown tier {str(tier)!r} (expected "
+                           f"{', '.join(DEFAULT_EXPECTED)})")
+        if not isinstance(roles, dict) or not roles:
+            raise KitError(f"checks.yaml: cost.expected.{tier} must be a mapping of role to rows")
+        wanted = {}
+        for role, count in roles.items():
+            name = canonical_role(role)
+            if name not in ROLES:
+                raise KitError(f"checks.yaml: cost.expected.{tier}: role {str(role)!r} is not one of "
+                               f"{', '.join(ROLES)}")
+            if isinstance(count, bool) or not isinstance(count, int) or count < 1:
+                raise KitError(f"checks.yaml: cost.expected.{tier}.{name} must be a whole number, 1 or more")
+            wanted[name] = count
+        expected[tier] = wanted
+    return {"check_since": since, "expected": expected}
+
+
+def load_config(root: Path) -> dict:
+    """`parse_config` of the working tree's `cost` section; off (no check_since) when checks.yaml is absent."""
+    path = Path(root) / "program" / "checks.yaml"
+    if not path.is_file():
+        return parse_config(None)
+    data = read_yaml(path)
+    return parse_config(data.get("cost") if isinstance(data, dict) else None)
+
+
+def gaps(root: Path, records: list[dict], config: dict, task_id: str | None = None) -> list[dict]:
+    """The cost rows a finished task lacks, as [{task, tier, role, want, have}], by task then in ROLES order.
+
+    Only when `config["check_since"]` is set: tasks whose record is `done` or `merged` with that terminal entry on
+    or after the date. Adopted tasks and imported lines are not checked. Report only: nothing is written."""
+    import status as status_module  # lazy: status imports the register, which nothing here needs otherwise
+
+    since = config.get("check_since")
+    if not since:
+        return []
+    have: dict[str, dict[str, int]] = {}
+    for record in records:
+        if record.get("imported") is True or "category" in record:
+            continue
+        counts = have.setdefault(record["task"], {})
+        role = canonical_role(record["role"])
+        counts[role] = counts.get(role, 0) + 1
+    found = []
+    for item in status_module.list_all(root):
+        name = item["task_id"]
+        if item["status"] not in ("done", "merged") or task_id not in (None, name):
+            continue
+        entries = [e for e in item["history"] if e.get("status") == item["status"]]
+        if not entries or str(entries[-1].get("at", ""))[:10] < since:
+            continue
+        tier = status_module.tier_of(item)
+        key = "fast" if tier == "standard" and status_module.is_fast(item) else tier
+        for role in ROLES:
+            want = config["expected"][key].get(role, 0)
+            if want and have.get(name, {}).get(role, 0) < want:
+                found.append({"task": name, "tier": tier, "role": role, "want": want,
+                              "have": have.get(name, {}).get(role, 0)})
+    return found
+
+
+def gap_lines(rows: list[dict]) -> list[str]:
+    """One line per task: `<ID> (<tier>): lens 1 of 2, qa 0 of 1`."""
+    by_task: dict[str, list[dict]] = {}
+    for row in rows:
+        by_task.setdefault(row["task"], []).append(row)
+    return [f"{task} ({items[0]['tier']}): " + ", ".join(f"{r['role']} {r['have']} of {r['want']}" for r in items)
+            for task, items in by_task.items()]
+
+
+def missing_lines(root: Path, task_id: str | None = None) -> list[str]:
+    return gap_lines(gaps(root, read(root), load_config(root), task_id))
 
 
 def _word(value: str, what: str) -> str:
@@ -223,6 +328,10 @@ def cmd_cost(args: argparse.Namespace) -> int:
         record = add(root, args.task, args.role, args.model, args.tokens, args.tools, args.seconds,
                      agent=args.agent, resume=args.resume)
         print(f"cost: {record['task']} {record['agent']} ({record['model']}) {record['tokens']} tokens")
+        counted = canonical_role(record["role"])
+        if counted != record["role"] or counted not in ROLES:
+            print(f"note: role {record['role']} is not one of {', '.join(ROLES)}; checks count it as "
+                  f"{counted if counted in ROLES else 'nothing'}", file=sys.stderr)
         for row in flagged(read(root)):
             if (row["task"], row["agent"]) == (record["task"], record["agent"]):
                 print("past the threshold: " + _flag_line(row))
@@ -239,8 +348,17 @@ def cmd_cost(args: argparse.Namespace) -> int:
                                                                      if r.get("category") == category])[category]))
         for row in flagged(records, args.tokens, args.resumes):
             print("past the threshold: " + _flag_line(row))
+        missing = missing_lines(root, args.task)
+        if missing:
+            print("missing cost rows:")
+            print("\n".join(missing))
+    elif action == "check":
+        missing = missing_lines(root, args.task)
+        if missing:
+            print("\n".join(missing))
+            return 1
     else:
-        raise KitError("cost needs an action: add or report")
+        raise KitError("cost needs an action: add, report or check")
     return 0
 
 
@@ -259,6 +377,8 @@ def _configure(parser: argparse.ArgumentParser) -> None:
     adder.add_argument("--resume", action="store_true", help="this run resumed the same agent")
     adder.add_argument("--allow-unknown", action="store_true", dest="allow_unknown",
                        help="log a task ID that is neither in the register nor an ad-hoc task")
+    check = actions.add_parser("check", help="the cost rows a finished task lacks (opt-in: cost.check_since)")
+    check.add_argument("task", nargs="?", help="only this task")
     report = actions.add_parser("report", help="totals per task, and the agents past the fresh-agent threshold")
     report.add_argument("--task")
     report.add_argument("--category", help="only the item lines of this category")
@@ -268,4 +388,4 @@ def _configure(parser: argparse.ArgumentParser) -> None:
 
 
 def register(add_command) -> None:
-    add_command("cost", cmd_cost, help="the cost log: add, report", configure=_configure)
+    add_command("cost", cmd_cost, help="the cost log: add, report, check", configure=_configure)
