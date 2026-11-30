@@ -10,7 +10,10 @@ docs (a pasted copy, a committed scratch report) makes the command refuse, remov
 Markers are never widened to make a refusal go away: find how the text got there.
 
 `blind <ID> --remove` removes the tree. It refuses when the tree holds any change beyond the deletions the blind
-step made, so a reviewer's own file is never lost; the deletions themselves do not count.
+step made (a modified, added or further deleted file), the deletions themselves not counting. Git-ignored files
+inside the tree are not seen by that check and go with it, so notes belong outside the tree.
+
+A tripwire refusal is printed on stdout as `FAILED: ...` with exit 1; every other refusal is the usual `error:`.
 """
 from __future__ import annotations
 
@@ -27,6 +30,11 @@ VERDICT_FILES = ("lens-*.md", "challenge*.md")  # under program/tasks/<ID>/
 VERDICT_MARKERS = ("# Lens report:", "# Challenger report:")  # at the start of a line
 MAX_BYTES = 1_048_576
 RECORD = "blind.json"
+MAIN_REF = f"refs/heads/{PRIMARY_BRANCH}"  # the branch: a tag named main must not stand in for it
+
+
+class TripwireRefusal(KitError):
+    """Verdict text sits in the blind tree; `str()` is the refusal without its `FAILED: ` prefix."""
 
 
 def tripwire(tree: Path, markers=VERDICT_MARKERS) -> list[str]:
@@ -61,7 +69,7 @@ def _record(root: Path, task_id: str) -> Path:
 
 
 def _status(tree: Path) -> set[str]:
-    return {line for line in git(tree, "status", "--porcelain", "--untracked-files=all").splitlines() if line}
+    return {line for line in git(tree, "status", "--porcelain", "-z", "--untracked-files=all").split("\0") if line}
 
 
 def blind(root: Path, task_id: str) -> Path:
@@ -72,9 +80,9 @@ def blind(root: Path, task_id: str) -> Path:
     path = _tree(root, task_id)
     if os.path.lexists(path):
         raise KitError(f"{path} already exists; remove it with `pk review blind {task_id} --remove`")
-    git(root, "worktree", "add", "--detach", str(path), PRIMARY_BRANCH)
+    git(root, "worktree", "add", "--detach", str(path), MAIN_REF)
     try:
-        listed = git(path, "ls-files", "--", f"program/tasks/{task_id}").splitlines()
+        listed = git(path, "ls-files", "-z", "--", f"program/tasks/{task_id}").split("\0")
         prefix = f"program/tasks/{task_id}/"
         dropped = sorted(p for p in listed if p.startswith(prefix) and "/" not in p[len(prefix):]
                          and any(fnmatch.fnmatchcase(p[len(prefix):], pat) for pat in VERDICT_FILES))
@@ -83,11 +91,16 @@ def blind(root: Path, task_id: str) -> Path:
         write_json(_record(root, task_id), {"task": task_id, "deleted": dropped})
         hits = tripwire(path)
     except BaseException:
-        git(root, "worktree", "remove", "--force", str(path))
+        try:
+            git(root, "worktree", "remove", "--force", str(path))
+            _record(root, task_id).unlink(missing_ok=True)
+        except (KitError, OSError):
+            pass  # the original error is the one to report
         raise
     if hits:
         remove_blind(root, task_id)
-        raise KitError(f"verdict text in the blind tree: {', '.join(hits)}; find how it got there (a copy into the "
+        _record(root, task_id).unlink(missing_ok=True)
+        raise TripwireRefusal(f"verdict text in the blind tree: {', '.join(hits)}; find how it got there (a copy into the "
                        "docs, a committed scratch report) rather than widening the markers")
     return path
 
@@ -96,6 +109,8 @@ def remove_blind(root: Path, task_id: str) -> None:
     """Remove the blind tree; refuses a change beyond the deletions the blind step made."""
     root = Path(root).resolve()
     path = _tree(root, task_id)
+    if not register_module.is_task_id(root, task_id):
+        raise KitError(f"{task_id!r} is not a task id")
     if not os.path.lexists(path):
         raise KitError(f"{path} does not exist")
     try:
@@ -121,7 +136,11 @@ def cmd_review(args: argparse.Namespace) -> int:
         remove_blind(root, args.task_id)
         print(f"removed blind tree: {_tree(root, args.task_id)}")
     else:
-        print(f"blind tree: {blind(root, args.task_id)}")
+        try:
+            print(f"blind tree: {blind(root, args.task_id)}")
+        except TripwireRefusal as refusal:
+            print(f"FAILED: {refusal}")
+            return 1
     return 0
 
 

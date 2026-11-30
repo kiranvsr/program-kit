@@ -108,6 +108,63 @@ class BlindTests(ReviewBase):
         with self.assertRaises(KitError):
             review.remove_blind(self.root, TASK)
 
+    def test_cli_refusal_is_the_failed_line_on_stdout_with_exit_1(self):
+        self.commit_notes("intro\n" + LENS)
+        code, out, err = self.cli("blind", TASK)
+        self.assertEqual(code, 1)
+        self.assertEqual(out.strip(), "FAILED: verdict text in the blind tree: program/notes.md; find how it got "
+                         "there (a copy into the docs, a committed scratch report) rather than widening the markers")
+        self.assertEqual(err, "")
+        self.assertFalse(self.tree.exists())
+
+    def test_cli_other_refusals_keep_the_error_path(self):
+        code, out, err = self.cli("blind", "nope")
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertIn("error:", err)
+
+    def test_remove_checks_the_task_id(self):
+        with self.assertRaises(KitError):
+            review.remove_blind(self.root, "x/../../foo")
+
+    def test_non_ascii_verdict_file_name_is_dropped(self):
+        folder = self.root / "program" / "tasks" / TASK
+        (folder / "lens-\u00e9.md").write_text(LENS)
+        sh(self.root, "git", "add", "-A")
+        sh(self.root, "git", "commit", "-q", "-m", "accent")
+        path = review.blind(self.root, TASK)
+        self.assertFalse(any(p.name.startswith("lens-") for p in (path / "program" / "tasks" / TASK).iterdir()))
+        review.remove_blind(self.root, TASK)
+        self.assertFalse(self.tree.exists())
+
+    def test_mid_way_failure_leaves_no_tree_and_no_record(self):
+        with mock.patch("review.tripwire", side_effect=RuntimeError("boom")):
+            with self.assertRaises(RuntimeError):
+                review.blind(self.root, TASK)
+        self.assertFalse(self.tree.exists())
+        self.assertNotIn(self.tree.name, sh(self.root, "git", "worktree", "list"))
+        self.assertFalse(review._record(self.root, TASK).exists())
+
+    def test_tripwire_refusal_leaves_no_record(self):
+        self.commit_notes(LENS)
+        with self.assertRaises(KitError):
+            review.blind(self.root, TASK)
+        self.assertFalse(review._record(self.root, TASK).exists())
+
+    def test_tripwire_does_not_follow_a_symlinked_directory(self):
+        (self.root / "program" / "linked").symlink_to(self.root / "program" / "tasks")
+        hits = review.tripwire(self.root)
+        self.assertFalse([h for h in hits if h.startswith("program/linked/")])
+        self.assertTrue(hits)
+
+    def test_remove_refuses_a_modified_tracked_file(self):
+        review.blind(self.root, TASK)
+        (self.tree / "program" / "tasks" / TASK / "SPEC.md").write_text("# edited\n")
+        with self.assertRaises(KitError) as raised:
+            review.remove_blind(self.root, TASK)
+        self.assertIn("SPEC.md", str(raised.exception))
+        self.assertTrue(self.tree.exists())
+
     def test_not_a_task_id(self):
         with self.assertRaises(KitError):
             review.blind(self.root, "nope")
