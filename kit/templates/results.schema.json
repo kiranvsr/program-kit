@@ -36,7 +36,8 @@
           "derived": {"type": "object", "description": "fields parsed from the real output"},
           "output_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$", "description": "over the full combined stdout and stderr"},
           "output_tail": {"type": "string", "description": "last 2000 characters of that output"},
-          "from_gate_step": {"enum": ["test"], "description": "optional (0.5.2): the row was built from the hand-back gate's own test step, which ran this argv at this head (Evidence.reuse_gate_test)"}
+          "from_gate_step": {"enum": ["test"], "description": "optional (0.5.2): the row was built from the hand-back gate's own test step, which ran this argv at this head (Evidence.reuse_gate_test)"},
+          "gate_step_resumed_at": {"type": "string", "description": "optional (0.8.0, KF-80): with from_gate_step, the time (UTC) of the earlier gate run whose test step passed on this same head, main and checks.yaml, from which the gate took the row instead of running the command"}
         }
       }
     },

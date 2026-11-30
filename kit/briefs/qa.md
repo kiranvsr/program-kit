@@ -57,5 +57,6 @@ A file in your scratch folder, named in your final message. Fixed headings, unde
 - Never accept a full-tier task on the standard tier's review, or review a task whose tier you were not told.
 - Never edit implementation code or hand-edit a hash.
 - Never claim a gate that was not run.
+- A test row with `gate_step_resumed_at` was taken from an earlier gate run of the same head, main and checks; re-run it yourself if the task is full tier.
 - Never leave your review worktree dirty: restore every planted bug by exact path.
 - Never end your turn while a background step of yours is still running; wait for it. Before you hand back, stop every background loop, monitor, tail or server you started.

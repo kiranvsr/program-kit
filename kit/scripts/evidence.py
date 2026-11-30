@@ -562,14 +562,16 @@ class Evidence(_MirrorCleanup):
         The gate's test step runs `checks.yaml`'s test commands in the task worktree at the head this run records,
         and hands their exit and full output to produce.py through PK_GATE_TEST_RESULTS. A command whose argv is
         byte-identical to one of them, run from the root (no `cwd`), is not run again: its row is built from that
-        output as `run_command` would build it, and carries `from_gate_step: "test"`. Without the variable (a run
-        outside the gate), with a file for another root or head, or for any other command, this is `run_command`.
+        output as `run_command` would build it, and carries `from_gate_step: "test"` (and, from 0.8.0, `gate_step_resumed_at` when the gate took the step from an
+        earlier run of the same tree). Without the variable (a run outside the gate), with a file for another root or head, or for any other command, this is `run_command`.
         """
         argv = _argv(argv, "command")
-        found = gate_test_output(self.root, self.head, argv)
+        found = gate_test_output(self.root, self.head, argv, with_resumed=True)
         if found is None:
             return self.run_command(label, argv, expect=expect, parse=parse, timeout=timeout)
-        record = {**self._command_record(label, argv, expect, parse, *found), "from_gate_step": "test"}
+        record = {**self._command_record(label, argv, expect, parse, *found[:2]), "from_gate_step": "test"}
+        if len(found) == 3:  # 0.8.0, KF-80: the gate resumed its test step from an earlier run of this tree
+            record["gate_step_resumed_at"] = found[2]
         self.commands.append(record)
         return record
 
@@ -953,12 +955,13 @@ class Evidence(_MirrorCleanup):
 
 # --- the gate's test-step output (0.5.2) ------------------------------------------
 
-def gate_test_output(root, head: str, argv: list[str]) -> tuple[int, str] | None:
+def gate_test_output(root, head: str, argv: list[str], with_resumed: bool = False) -> tuple | None:
     """(exit, full output) of `argv` as the hand-back gate's test step ran it in `root` at `head`, or None.
 
     Read from the file PK_GATE_TEST_RESULTS names: `{"root", "head", "commands": [{"argv", "exit", "output"}]}`.
     No variable, an unreadable or malformed file, another root or head, or no byte-identical argv gives None, so
-    the caller runs the command itself.
+    the caller runs the command itself. A command the gate took from a mark of an earlier run (0.8.0, KF-80) carries
+    `resumed_at`; with `with_resumed` that time is a third item of the result.
     """
     name = os.environ.get(GATE_TEST_ENV)
     if not name:
@@ -973,7 +976,8 @@ def gate_test_output(root, head: str, argv: list[str]) -> tuple[int, str] | None
     for command in data["commands"]:
         if isinstance(command, dict) and command.get("argv") == argv and _is_int(command.get("exit")) \
                 and isinstance(command.get("output"), str):
-            return command["exit"], command["output"]
+            return (command["exit"], command["output"]) + ((command["resumed_at"],) if isinstance(
+                command.get("resumed_at"), str) and with_resumed else ())
     return None
 
 
@@ -1397,6 +1401,8 @@ def validate_results(data) -> list[str]:
             bad(where, "marked as_expected although exit differs from expected_exit")
         if "from_gate_step" in cmd and cmd["from_gate_step"] != "test":
             bad(where, "from_gate_step must be test, the only gate step whose output a producer reuses")
+        if "gate_step_resumed_at" in cmd and not isinstance(cmd["gate_step_resumed_at"], str):
+            bad(where, "gate_step_resumed_at must be a string")
         flags.append(cmd["as_expected"])
     if isinstance(data["all_commands_as_expected"], bool) and data["all_commands_as_expected"] != all(flags):
         bad("all_commands_as_expected", f"is {data['all_commands_as_expected']} but the commands give {all(flags)}")
