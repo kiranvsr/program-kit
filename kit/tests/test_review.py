@@ -172,3 +172,59 @@ class BlindTests(ReviewBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Options(ReviewBase):
+    AUTHOR = "## Storage\n- keep rows\n- drop rows\n\n## Naming\n- short\n"
+    CHALLENGER = "## Storage\n- drop rows\n- archive rows\n\n## Extra\n- maybe\n"
+
+    def files(self, author, challenger):
+        a, c = self.root / "author.md", self.root / "challenger.md"
+        a.write_text(author)
+        c.write_text(challenger)
+        return str(a), str(c)
+
+    def labels(self, key, point):
+        return dict(key[point])
+
+    def test_labels_do_not_follow_source_order(self):
+        one = review.merge(TASK, review.parse_options("## P\n- x\n- y\n- z\n"), review.parse_options("## P\n- w\n"))
+        two = review.merge(TASK, review.parse_options("## P\n- w\n"), review.parse_options("## P\n- z\n- y\n- x\n"))
+        by_text = lambda md: sorted(line for line in md[0].splitlines() if line.startswith("- "))
+        self.assertEqual(by_text(one), by_text(two))
+        self.assertEqual(list(one[1]["P"].values()).count("both"), 0)
+
+    def test_identical_text_is_merged_as_both(self):
+        md, key = review.merge(TASK, review.parse_options(self.AUTHOR), review.parse_options(self.CHALLENGER))
+        self.assertEqual(sorted(key["Storage"].values()), ["author", "both", "challenger"])
+        self.assertEqual(md.count("drop rows"), 1)
+
+    def test_point_only_in_challenger_is_appended(self):
+        md, key = review.merge(TASK, review.parse_options(self.AUTHOR), review.parse_options(self.CHALLENGER))
+        self.assertEqual(list(key), ["Storage", "Naming", "Extra"])
+        self.assertEqual(list(key["Extra"].values()), ["challenger"])
+
+    def test_reveal_prints_key(self):
+        a, c = self.files(self.AUTHOR, self.CHALLENGER)
+        code, out, _ = self.cli("options", TASK, "--author", a, "--challenger", c)
+        self.assertEqual(code, 0)
+        self.assertIn("## Storage", out)
+        self.assertNotIn("author", out)
+        code, out, _ = self.cli("options", TASK, "--reveal")
+        self.assertEqual(code, 0)
+        self.assertIn('"Extra"', out)
+        self.assertIn('"challenger"', out)
+
+    def test_reveal_without_key(self):
+        code, out, _ = self.cli("options", TASK, "--reveal")
+        self.assertEqual((code, out.strip()), (0, f"no options key for {TASK}"))
+
+    def test_malformed_file_is_refused_with_line_number(self):
+        a, c = self.files("## P\n- ok\nstray text\n", self.CHALLENGER)
+        code, _, err = self.cli("options", TASK, "--author", a, "--challenger", c)
+        self.assertNotEqual(code, 0)
+        self.assertIn("line 3", err)
+
+    def test_duplicate_point_is_refused(self):
+        with self.assertRaises(KitError):
+            review.parse_options("## P\n- a\n## P\n- b\n")

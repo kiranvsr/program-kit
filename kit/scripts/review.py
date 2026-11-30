@@ -19,7 +19,10 @@ from __future__ import annotations
 
 import argparse
 import fnmatch
+import hashlib
+import json
 import os
+import string
 from pathlib import Path
 
 import keptlogs
@@ -30,6 +33,7 @@ VERDICT_FILES = ("lens-*.md", "challenge*.md")  # under program/tasks/<ID>/
 VERDICT_MARKERS = ("# Lens report:", "# Challenger report:")  # at the start of a line
 MAX_BYTES = 1_048_576
 RECORD = "blind.json"
+OPTIONS_KEY = "options-key.json"
 MAIN_REF = f"refs/heads/{PRIMARY_BRANCH}"  # the branch: a tag named main must not stand in for it
 
 
@@ -127,10 +131,88 @@ def remove_blind(root: Path, task_id: str) -> None:
         pass
 
 
+def parse_options(text: str) -> dict[str, list[str]]:
+    """`## <point>` headings, each with `- <option>` lines; a duplicate point or any other text is refused."""
+    points: dict[str, list[str]] = {}
+    current = None
+    for number, line in enumerate(text.splitlines(), 1):
+        if not line.strip():
+            continue
+        if line.startswith("## "):
+            current = line[3:].strip()
+            if not current or current in points:
+                raise KitError(f"line {number}: empty or duplicate point {current!r}")
+            points[current] = []
+        elif line.startswith("- ") and current is not None and line[2:].strip():
+            points[current].append(line[2:].strip())
+        else:
+            raise KitError(f"line {number}: expected '## <point>' or '- <option>', got {line!r}")
+    return points
+
+
+def merge(task_id: str, author: dict, challenger: dict) -> tuple[str, dict]:
+    """The merged options as markdown, and the key `{point: {label: author | challenger | both}}`.
+
+    Labels follow a hash of the task, point and text, so neither source order nor file shows in them.
+    """
+    names = list(author) + [p for p in challenger if p not in author]
+    lines, key = [], {}
+    for point in names:
+        source: dict[str, str] = {}
+        for who, options in (("author", author), ("challenger", challenger)):
+            for text in options.get(point, []):
+                source[text] = "both" if text in source else who
+        ordered = sorted(source, key=lambda t: hashlib.sha256(f"{task_id}\0{point}\0{t}".encode()).hexdigest())
+        if len(ordered) > len(string.ascii_uppercase):
+            raise KitError(f"point {point!r} has more than {len(string.ascii_uppercase)} options")
+        key[point] = {string.ascii_uppercase[i]: source[t] for i, t in enumerate(ordered)}
+        lines.append(f"## {point}")
+        lines.extend(f"- {string.ascii_uppercase[i]}: {t}" for i, t in enumerate(ordered))
+        lines.append("")
+    return "\n".join(lines), key
+
+
+def _options_key(root: Path, task_id: str) -> Path:
+    common = Path(git(root, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+    return keptlogs.folder(common, task_id) / OPTIONS_KEY
+
+
+def _read_options(path: str) -> dict[str, list[str]]:
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise KitError(f"cannot read {path}: {exc}") from exc
+    try:
+        return parse_options(text)
+    except KitError as exc:
+        raise KitError(f"{path}: {exc}") from exc
+
+
+def cmd_options(args: argparse.Namespace) -> int:
+    root = find_root()
+    if not register_module.is_task_id(root, args.task_id):
+        raise KitError(f"{args.task_id!r} is not a task id")
+    keyfile = _options_key(root, args.task_id)
+    if args.reveal:
+        if not keyfile.is_file():
+            print(f"no options key for {args.task_id}")
+        else:
+            print(json.dumps(read_json(keyfile), indent=2))
+        return 0
+    if not (args.author and args.challenger):
+        raise KitError("options needs --author FILE and --challenger FILE, or --reveal")
+    markdown, key = merge(args.task_id, _read_options(args.author), _read_options(args.challenger))
+    write_json(keyfile, key)
+    print(markdown)
+    return 0
+
+
 def cmd_review(args: argparse.Namespace) -> int:
     action = getattr(args, "review_action", None)
+    if action == "options":
+        return cmd_options(args)
     if action != "blind":
-        raise KitError("review needs an action: blind")
+        raise KitError("review needs an action: blind, options")
     root = find_root()
     if args.remove:
         remove_blind(root, args.task_id)
@@ -150,7 +232,12 @@ def _configure(parser: argparse.ArgumentParser) -> None:
                                                "for spec QA phase 1")
     blinder.add_argument("task_id", metavar="ID")
     blinder.add_argument("--remove", action="store_true", help="remove the blind tree")
+    opts = actions.add_parser("options", help="merge the author's and challenger's options, anonymised")
+    opts.add_argument("task_id", metavar="ID")
+    opts.add_argument("--author", metavar="FILE")
+    opts.add_argument("--challenger", metavar="FILE")
+    opts.add_argument("--reveal", action="store_true", help="print the key of the last merge")
 
 
 def register(add_command) -> None:
-    add_command("review", cmd_review, help="reviewer helpers: blind", configure=_configure)
+    add_command("review", cmd_review, help="reviewer helpers: blind, options", configure=_configure)
