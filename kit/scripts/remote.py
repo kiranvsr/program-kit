@@ -117,6 +117,7 @@ import latework
 import lock
 import outcome
 import plants as plants_module
+import stepmarks
 import store
 from common import KitError, find_root, git
 
@@ -916,6 +917,77 @@ def _lane_outcome(root: Path, settings: dict, lane: str, task_id: str, stamp: st
         _say(f"gate outcome copied to {target}")
 
 
+def _resume_on(root: Path, pk_args: list[str]) -> bool:
+    """Whether the gate resumes passed steps (`gate_runs.resume_passed_steps` on main, no `--no-resume`): only then do
+    step marks travel (0.8.0, KF-80)."""
+    try:
+        on = gate.load_checks_at(root, gate.MAIN)["gate_runs"]["resume_passed_steps"]
+    except KitError:
+        return False
+    return bool(on) and "--no-resume" not in pk_args
+
+
+def _marks_tar(root: Path, task_id: str) -> bytes | None:
+    """A tar of the task's local step marks (valid ones, named as marks are), or None when there are none."""
+    folder = keptlogs.folder(_common(root), task_id) / stepmarks.DIR
+    try:
+        names = sorted(item.name for item in folder.iterdir() if stepmarks.NAME.match(item.name))
+    except OSError:
+        return None
+    raw, count = io.BytesIO(), 0
+    with tarfile.open(fileobj=raw, mode="w") as archive:
+        for name in names:
+            if stepmarks.load(_common(root), task_id, name[:-5]) is None:
+                continue
+            try:
+                data = (folder / name).read_bytes()
+            except OSError:
+                continue
+            info = tarfile.TarInfo(name)
+            info.size, info.mode = len(data), 0o644
+            archive.addfile(info, io.BytesIO(data))
+            count += 1
+    return raw.getvalue() if count else None
+
+
+def _marks_lines(task_id: str) -> list[str]:
+    """Lane script lines that place the marks read from stdin in the lane's `pk-logs/<ID>/steps/`, each by a rename
+    from a folder beside it (a partial copy is never a mark); a failure is said and the step runs on."""
+    steps = f"\"$(git rev-parse --path-format=absolute --git-common-dir)\"/{keptlogs.DIR}/{_q(task_id)}/{stepmarks.DIR}"
+    return [f"d={steps}",
+            "mkdir -p \"$d\" && t=$(mktemp -d \"$d/.in.XXXXXX\") && { tar -xf - -C \"$t\" && "
+            "for f in \"$t\"/[0-9a-f]*.json; do [ -f \"$f\" ] || continue; mv -f \"$f\" \"$d\"/; done; "
+            "rm -rf \"$t\"; } || echo 'step marks: could not be placed on the lane; the gate runs on' >&2"]
+
+
+def _lane_marks(root: Path, settings: dict, lane: str, task_id: str) -> None:
+    """Copy the marks the lane's gate wrote back into this task's steps folder, only names not there yet, each
+    `where` now `<VAR>:<lane>`. A failure is said and nothing else changes (the gate's exit code is the lane's)."""
+    listing = (f"{{ d=\"$(git rev-parse --git-common-dir)\"/{keptlogs.DIR}/{_q(task_id)}/{stepmarks.DIR}; "
+               "if [ -d \"$d\" ]; then find \"$d\" -maxdepth 1 -type f -name '[0-9a-f]*.json' -print0; fi; }")
+    var, here, wrote = settings["host_var"], keptlogs.folder(_common(root), task_id) / stepmarks.DIR, 0
+    try:
+        found = _fetch_files(settings, f"{settings['base']}/{lane}", listing)
+        for name, raw in sorted(found):
+            base = PurePosixPath(name).name
+            if not stepmarks.NAME.match(base) or (here / base).exists():
+                continue
+            try:
+                mark = json.loads(raw.decode("utf-8"))
+            except ValueError:
+                continue
+            if not stepmarks.valid(mark, base[:-5]):
+                continue
+            mark["where"] = f"{var}:{lane}"
+            _write_new(here / base, (json.dumps(mark, indent=2, sort_keys=True) + "\n").encode("utf-8"), None)
+            wrote += 1
+    except (KitError, tarfile.TarError, OSError, EOFError) as exc:
+        _say(f"step marks: none copied back from the lane ({gate._show(_scrub(settings, str(exc)))})")
+        return
+    if wrote:
+        _say(f"step marks copied back: {wrote}")
+
+
 # --- the steps ----------------------------------------------------------------------------------------------
 
 def _task_checks(root: Path, task_id: str, branch: str, kind: str) -> Path:
@@ -997,9 +1069,12 @@ def _step(root: Path, settings: dict, task_id: str, branch: str, kind: str, pk_a
     command = [*_prefix(settings, lane), "python3", kit, "gate",
                "handback" if kind == "gate" else "plants", task_id, "--branch", branch, *pk_args]
     stamp = keptlogs.stamp()  # names this run's kept logs on the lane, so its digest is found (0.7.6, KF-77)
-    body = [*_clean_lines(settings, name), *_mark_lines(settings, name), *_prepare_task(task_id, branch),
-            *_prune_lines(), *_prepare_lines(f".worktrees/{name}", head, kit),
+    resume = kind == "gate" and _resume_on(root, pk_args)
+    marks = None if (dry_run or not resume) else _marks_tar(root, task_id)
+    body = [*(_marks_lines(task_id) if marks else []), *_clean_lines(settings, name), *_mark_lines(settings, name),
+            *_prepare_task(task_id, branch), *_prune_lines(), *_prepare_lines(f".worktrees/{name}", head, kit),
             *_setup_lines(settings, f".worktrees/{name}"), f"export {keptlogs.STAMP_ENV}={_q(stamp)}",
+            *([f"export {stepmarks.WHERE_ENV}={_q(settings['host_var'] + ':' + lane)}"] if resume else []),
             "exec " + shlex.join(command)]
     script = _lane_script(settings, lane, owner, main_sha, body, head[:12])
     if dry_run:
@@ -1014,7 +1089,7 @@ def _step(root: Path, settings: dict, task_id: str, branch: str, kind: str, pk_a
         _say(kit_note)
     _push(root, settings, refspecs)
     _say(f"{task_id} {kind} on {_label(settings)}:{lane} at {head[:12]}: {shlex.join(command)}")
-    proc = _remote(settings, script)
+    proc = _remote(settings, script, stdin=marks)
     if kind == "gate" and proc.returncode == SSH_FAILED:  # ssh itself failed: the lane never answered (KF-79)
         return _unreachable(root, settings, lane, task_id, head, main_sha)
     lane_dir = f"{settings['base']}/{lane}"
@@ -1033,6 +1108,8 @@ def _step(root: Path, settings: dict, task_id: str, branch: str, kind: str, pk_a
         _say(f"copied back {path}")
     if kind == "gate":
         _lane_outcome(root, settings, lane, task_id, stamp)
+        if resume:
+            _lane_marks(root, settings, lane, task_id)
     if kind == "gate" and proc.returncode != 0:
         _kept_digests(root, settings, lane, task_id, stamp)
     if kind == "plants" and written:

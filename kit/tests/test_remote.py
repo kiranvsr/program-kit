@@ -4,16 +4,21 @@ stands in for the machine; a local directory holds the bare mirror and the lanes
 home of its own, stand in for several machines (hosts_env, lane sizes, lane worktree clean-up, status)."""
 import _paths  # noqa: F401  (must come first: puts kit/scripts/ on sys.path)
 import os
+import io
+import json
 import shutil
 import subprocess
 import sys
 import tempfile
+import tarfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import gate
 import remote
+import stepmarks
 from common import KitError, write_yaml
 from test_gate import checks_data
 
@@ -328,10 +333,11 @@ class TwoHosts(RemoteBase):
         self.env.pop("PK_REMOTE_HOST", None)
         self.env.update(HOSTS, FAKE_HOMES=str(self.homes))
 
-    def write_section(self, **over):
+    def write_section(self, resume=False, **over):
         data = {"hosts_env": ["PK_A", "PK_B"], "dir": "lanes", "lanes": LANES, "sizes": {"gate": "big", "run": "small"},
                 "env": {"LANE_FLAG": "on"}, **over}
-        write_yaml(self.root / "program" / "checks.yaml", checks_data(remote=data))
+        top = {"gate_runs": {"resume_passed_steps": True}} if resume else {}
+        write_yaml(self.root / "program" / "checks.yaml", checks_data(remote=data, **top))
         commit(self.root, "two hosts")
 
     def lane(self, dest, lane):
@@ -1047,3 +1053,140 @@ class Outcomes(TwoHosts):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# A stand-in for `pk gate handback` on the lane that uses the lane's own stepmarks: a mark of the fixed tree key is
+# resumed (the gate's own line) or else saved, with the kit's `where`, and the gate then fails at its plan step.
+MARK_KEY = "ab" * 32
+FAKE_MARK_GATE = """import os
+import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, os.path.join(os.getcwd(), "kit", "scripts"))
+import stepmarks
+
+task = sys.argv[sys.argv.index("handback") + 1]
+common = Path(subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], capture_output=True,
+                             text=True, check=True).stdout.strip())
+key = "%s"
+print("stdin bytes: %%d" %% len(sys.stdin.buffer.read()))
+mark = stepmarks.load(common, task, key)
+if mark is not None:
+    print("step test: passed earlier on this tree (%%s, %%s); not run again" %% (mark["where"], mark["at"]))
+    sys.exit(0)
+stepmarks.save(common, task, key, "test", [{"argv": ["t"], "exit": 0, "output": "ok"}], stepmarks.where())
+print("FAILED: plan")
+sys.exit(1)
+""" % MARK_KEY
+
+
+class Marks(TwoHosts):
+    """KF-80: a step mark travels with the task between lanes."""
+
+    def setUp(self):
+        super().setUp()
+        (self.root / "fake_gate.py").write_text(FAKE_MARK_GATE)
+        self.write_section(resume=True, wrap=["python3", "fake_gate.py"])
+        self.common = self.root / ".git"
+        self.local = self.common / "pk-logs" / TASK / "steps"
+
+    def lane_steps(self, dest, task=TASK):
+        return self.lane(dest, "big") / ".git" / "pk-logs" / task / "steps"
+
+    def test_mark_from_host_a_resumes_on_host_b(self):
+        first = self.pk("gate", TASK, "--host", "PK_A", "--lane", "big")
+        self.assertEqual(first.returncode, 1, first.stdout + first.stderr)
+        got = json.loads((self.local / f"{MARK_KEY}.json").read_text())
+        self.assertEqual(got["where"], "PK_A:big")
+        second = self.pk("gate", TASK, "--host", "PK_B", "--lane", "big")
+        self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+        self.assertIn("step test: passed earlier on this tree (PK_A:big", second.stdout)
+        for done in (first, second):
+            self.assert_no_destination(done)
+        for mark in self.local.glob("*.json"):
+            self.assertNotIn("alpha-host", mark.read_text())
+
+    def test_marks_of_other_tasks_are_not_sent(self):
+        other = self.common / "pk-logs" / "OTHER-1" / "steps"
+        stepmarks.save(self.common, "OTHER-1", "cd" * 32, "test", [], "local")
+        stepmarks.save(self.common, TASK, "ef" * 32, "test", [], "local")
+        (self.local / "notes.json").write_text("{}\n")
+        (self.local / ("12" * 32 + ".json")).write_text('{"key": "')  # truncated
+        result = self.pk("gate", TASK, "--host", "PK_B", "--lane", "big")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertTrue(other.is_dir())
+        self.assertFalse((self.lane("beta-host", "big") / ".git" / "pk-logs" / "OTHER-1").exists())
+        names = sorted(p.name for p in self.lane_steps("beta-host").iterdir())
+        self.assertEqual(names, sorted([f"{'ef' * 32}.json", f"{MARK_KEY}.json"]))
+
+    def test_resume_off_sends_nothing_and_copies_nothing(self):
+        self.write_section(wrap=["python3", "fake_gate.py"])  # resume off
+        stepmarks.save(self.common, TASK, "ef" * 32, "test", [], "local")
+        result = self.pk("gate", TASK, "--host", "PK_B", "--lane", "big")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("stdin bytes: 0", result.stdout)
+        self.assertEqual(sorted(p.name for p in self.lane_steps("beta-host").iterdir()), [f"{MARK_KEY}.json"])
+        self.assertEqual(sorted(p.name for p in self.local.iterdir()), [f"{'ef' * 32}.json"])  # nothing came back
+        self.assertNotIn("step marks", result.stderr)
+        self.assertEqual(json.loads(self.lane_steps("beta-host").joinpath(f"{MARK_KEY}.json").read_text())["where"],
+                         "local")
+
+
+def tar_of(files):
+    raw = io.BytesIO()
+    with tarfile.open(fileobj=raw, mode="w") as archive:
+        for name, data in files:
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            archive.addfile(info, io.BytesIO(data))
+    return raw.getvalue()
+
+
+class MarksBack(unittest.TestCase):
+    """`_lane_marks`: what a lane's steps folder brings back, and what it must never do."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        sh(self.root, "git", "init", "-q", "-b", "main")
+        self.settings = {"host_var": "PK_A", "base": "lanes", "host": "alpha-host", "hosts_env": ["PK_A"],
+                         "keep_worktrees": False}
+        self.local = self.root / ".git" / "pk-logs" / TASK / "steps"
+
+    def mark(self, key, where="alpha-host"):
+        return json.dumps({"key": key, "step": "test", "at": "2026-11-30T00:00:00Z", "where": where,
+                           "entries": []}).encode()
+
+    def back(self, members):
+        with mock.patch.object(remote, "_fetch_files", return_value=members):
+            remote._lane_marks(self.root, self.settings, "big", TASK)
+
+    def test_only_new_valid_named_marks_are_written_with_the_lane_as_where(self):
+        have = "ab" * 32
+        stepmarks.save(self.root / ".git", TASK, have, "test", [], "local")
+        new = "cd" * 32
+        self.back([(f"x/steps/{have}.json", self.mark(have)), (f"x/steps/{new}.json", self.mark(new)),
+                   ("x/steps/notes.json", b"{}"), (f"x/steps/{'ee' * 32}.json", b'{"key": "'),
+                   (f"x/steps/{'ff' * 32}.json", self.mark("00" * 32)), (f"x/steps/{'ab' * 31}.json", b"{}")])
+        self.assertEqual(sorted(p.name for p in self.local.iterdir()), sorted([f"{have}.json", f"{new}.json"]))
+        self.assertEqual(json.loads((self.local / f"{new}.json").read_text())["where"], "PK_A:big")
+        self.assertEqual(json.loads((self.local / f"{have}.json").read_text())["where"], "local")
+
+    def test_a_copy_back_that_fails_says_so_and_goes_on(self):
+        for failure in (KitError("pk remote: cannot read the step's files back: ssh 255"), tarfile.TarError("bad"),
+                        OSError("disk")):
+            with mock.patch.object(remote, "_fetch_files", side_effect=failure), \
+                    mock.patch.object(remote, "_say") as say:
+                remote._lane_marks(self.root, self.settings, "big", TASK)
+            self.assertIn("step marks", say.call_args[0][0])
+        self.assertFalse(self.local.exists())
+
+    def test_the_marks_sent_are_a_tar_of_the_tasks_valid_marks_only(self):
+        stepmarks.save(self.root / ".git", TASK, "ab" * 32, "test", [], "local")
+        (self.local / "notes.json").write_text("{}\n")
+        data = remote._marks_tar(self.root, TASK)
+        with tarfile.open(fileobj=io.BytesIO(data)) as archive:
+            self.assertEqual(archive.getnames(), [f"{'ab' * 32}.json"])
+        self.assertIsNone(remote._marks_tar(self.root, "NOPE-1"))

@@ -943,7 +943,7 @@ def _gate_step(step: str, checks: dict, cwd: Path, sink: list | None,
     if _RESUME is None or _RESUME[tree] is None:
         return _step_lines(step, commands, cwd, sink=sink, timeout=timeout)
     return _marked_step(step, commands, cwd, task_id=_RESUME["task"], tree=_RESUME[tree], sink=sink,
-                        timeout=timeout)
+                        timeout=timeout, where=stepmarks.where())
 
 
 def _commands(argvs: list[list[str]]) -> list[tuple[list[str], int]]:

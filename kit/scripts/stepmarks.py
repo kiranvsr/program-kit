@@ -30,6 +30,15 @@ from common import KitError
 RESUMABLE = ("build", "compile_check", "test", "scan", "extra_gate")
 DIR = "steps"
 _KEY = re.compile(r"[0-9a-f]{64}\Z")
+NAME = re.compile(r"[0-9a-f]{64}\.json\Z")  # a mark's file name; anything else in the folder is never sent or taken
+WHERE_ENV = "PK_STEP_WHERE"  # set by `pk remote` on a lane: `<VAR>:<lane>`, the variable's name and never its value
+_WHERE = re.compile(r"[A-Za-z0-9_.-]+:[A-Za-z0-9_.-]+\Z")
+
+
+def where() -> str:
+    """Where this gate runs, for a mark: `<VAR>:<lane>` on a lane (`WHERE_ENV`), else `local`."""
+    given = os.environ.get(WHERE_ENV, "").strip()
+    return given if _WHERE.match(given) else "local"
 
 
 def _git(cwd: Path, *argv: str) -> str | None:
@@ -108,6 +117,18 @@ def save(common: Path, task_id: str, key: str, step: str, entries: list[dict], w
     return path
 
 
+def valid(data: object, key: str) -> bool:
+    """Whether `data` is a mark of `key`: the shape `save` writes."""
+    if not isinstance(data, dict) or data.get("key") != key:
+        return False
+    if not all(isinstance(data.get(name), str) and data[name] for name in ("step", "at", "where")):
+        return False
+    entries = data.get("entries")
+    return isinstance(entries, list) and all(
+        isinstance(item, dict) and isinstance(item.get("argv"), list) and isinstance(item.get("exit"), int)
+        and not isinstance(item.get("exit"), bool) and isinstance(item.get("output"), str) for item in entries)
+
+
 def load(common: Path, task_id: str, key: str) -> dict | None:
     """The mark stored under `key`, or None when it is missing, unreadable, not that shape or of another key."""
     if not _KEY.match(key):
@@ -116,13 +137,4 @@ def load(common: Path, task_id: str, key: str) -> dict | None:
         data = json.loads((keptlogs.folder(common, task_id) / DIR / f"{key}.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    if not isinstance(data, dict) or data.get("key") != key:
-        return None
-    if not all(isinstance(data.get(name), str) and data[name] for name in ("step", "at", "where")):
-        return None
-    entries = data.get("entries")
-    if not isinstance(entries, list) or not all(
-            isinstance(item, dict) and isinstance(item.get("argv"), list) and isinstance(item.get("exit"), int)
-            and not isinstance(item.get("exit"), bool) and isinstance(item.get("output"), str) for item in entries):
-        return None
-    return data
+    return data if valid(data, key) else None
