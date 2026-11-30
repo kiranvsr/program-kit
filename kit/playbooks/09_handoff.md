@@ -17,7 +17,7 @@ What each role reads at start, and nothing more. Sizes are the kit's files as sh
 | Implementer, full or standard tier | `kit/rules/RULES.md` parts 1 to 3, `kit/briefs/implementer.md`, `program/COMMON.md`, the task's definition | 19.4 |
 | Implementer, light tier | `kit/rules/RULES.md` parts 1 and 2, `kit/briefs/implementer.md`, `program/COMMON.md`, the task's definition (the fast-path `BRIEF.md`, or its SPEC and PLAN) | 13.7 |
 | QA | `kit/rules/RULES.md` parts 1 to 3, `kit/briefs/qa.md`, `program/COMMON.md`, the task's definition, the diff file and the stat file | 21.0 |
-| Spec QA | `kit/rules/RULES.md` parts 1 and 2, `kit/briefs/spec_qa.md`, `program/COMMON.md`, the SPEC and PLAN | 14.2 |
+| Spec QA | `kit/rules/RULES.md` parts 1 and 2, `kit/briefs/spec_qa.md`, `program/COMMON.md`, the SPEC and PLAN | 14.5 |
 
 A lens reviewer of a full-tier spec (`07_task_specs.md`, step 6a) reads, by design, no rules file and no `program/COMMON.md`: only `kit/briefs/lens.md`, its one rubric from `kit/rubrics/` and the task's documents.
 

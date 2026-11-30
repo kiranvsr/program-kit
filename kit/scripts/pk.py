@@ -37,7 +37,7 @@ COMMAND_MODULES: tuple[str, ...] = ("status", "rulings", "register", "briefs", "
                                     "stale", "fetch", "gate", "worktree", "handoff", "change", "manifest",
                                     "cost", "tracker", "land", "fingerprint", "dashboard", "drift", "precheck",
                                     "hook", "research", "remote", "lock", "feedback", "progress", "scan",
-                                    "sweep", "adopt", "ext", "lessons")
+                                    "sweep", "adopt", "review", "ext", "lessons")
 
 COMMANDS: dict[str, Callable[[argparse.Namespace], int]] = {}
 CONFIGURERS: dict[str, tuple[str, Callable[[argparse.ArgumentParser], None] | None]] = {}
