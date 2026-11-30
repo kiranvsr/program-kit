@@ -141,6 +141,11 @@ def run_quiet(function, *args, **kwargs):
     return rc, out.getvalue()
 
 
+def without_outcome(text):
+    """`text` without the gate's `gate outcome:` line (0.8.0, KF-79): the tests of the steps read the lines before it."""
+    return "".join(ln for ln in text.splitlines(keepends=True) if not ln.startswith("gate outcome: "))
+
+
 class GitBase(unittest.TestCase):
     """A throwaway repository on branch main, with a controlled PATH and the produce.py environment."""
 
@@ -226,19 +231,19 @@ class HandbackBase(GitBase):
     def handback(self, **kwargs):
         rc, out = run_quiet(gate.handback, self.root, TASK, BRANCH, **kwargs)
         self.check_ok_lines(rc, out)
-        return rc, out
+        return rc, without_outcome(out)
 
     def merge_check(self, **kwargs):
         rc, out = run_quiet(gate.merge_check, self.root, BRANCH, **kwargs)
         self.check_ok_lines(rc, out)
-        return rc, out
+        return rc, without_outcome(out)
 
     def run_cli(self, *argv):
         out, err = io.StringIO(), io.StringIO()
         with mock.patch.object(gate, "find_root", return_value=self.root), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             rc = pk.main(["gate", *argv])
-        return rc, out.getvalue(), err.getvalue()
+        return rc, without_outcome(out.getvalue()), err.getvalue()
 
     def assert_no_forged_ok(self, *streams):
         for text in streams:
@@ -435,6 +440,7 @@ class ParallelStepsRunTests(HandbackBase):
         serial, parallel = self.serial_and_parallel(self.merge_check)
         self.assertEqual(parallel, serial)
         self.assertEqual(parallel[1].splitlines()[-1], "FAILED: scan missing tool: gitleaks")
+        self.assertEqual(parallel[0], 75)  # 0.8.0: a missing tool is an infra failure, retryable
 
     def test_the_light_tier_is_unchanged(self):
         self.set_checks(True)
@@ -646,7 +652,7 @@ class HandbackTests(HandbackBase):
     def test_missing_scanner_fails_gate(self):
         (self.bin / "gitleaks").unlink()
         rc, out = self.handback()
-        self.assertEqual(rc, 1)
+        self.assertEqual(rc, 75)  # 0.8.0 (KF-79): infra
         self.assertEqual(out.splitlines()[-1], "FAILED: scan missing tool: gitleaks")
         self.assertNotIn("OK: ", out)
         self.assert_no_trial_left()
@@ -708,7 +714,7 @@ class HandbackTests(HandbackBase):
     def test_plan_tool_missing_is_reported(self):
         self.set_plan("## Exact Commands\n$ no-such-tool --x\n")
         rc, out = self.handback()
-        self.assertEqual((rc, out.splitlines()[-1]), (1, "FAILED: plan missing tool: no-such-tool"))
+        self.assertEqual((rc, out.splitlines()[-1]), (75, "FAILED: plan missing tool: no-such-tool"))
 
     def test_zero_plan_commands_fails(self):
         for text in ("# Plan\n$ echo hi\n", "## Exact Commands\n\nnothing here\n"):
@@ -1207,7 +1213,7 @@ class MergeCheckTests(HandbackBase):
         self.assertTrue(out.splitlines()[-1].startswith("kept log: "))
         (self.bin / "gitleaks").unlink()
         rc, out = self.merge_check()
-        self.assertEqual((rc, out.splitlines()[-1]), (1, "FAILED: scan missing tool: gitleaks"))
+        self.assertEqual((rc, out.splitlines()[-1]), (75, "FAILED: scan missing tool: gitleaks"))
         self.assert_no_trial_left()
 
     def test_merge_check_runs_every_step_in_order_on_the_trial_merge(self):

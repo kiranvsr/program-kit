@@ -164,7 +164,8 @@ class YamlTemplateTests(unittest.TestCase):
              "e2e": {"command": [["make", "e2e"]], "paths": ["web/src/"], "specs": ["web/e2e/"], "timeout": 5400},
              "secret_scan": [["tools/secret-scan", "."]]},
             {"processes": {"max_age_hours": 24, "paths": ["/tmp/agent-scratch/this-project"],  # 0.6.2: pk sweep
-                           "kill_grace_seconds": 5, "drift": "note"}}])  # and D9 (KF-60)
+                           "kill_grace_seconds": 5, "drift": "note"}},  # and D9 (KF-60)
+            {"gate_runs": {"timeout_patterns": ["panic: test timed out after"]}}])  # 0.8.0: outcome classes (KF-79)
         import gate  # the examples are ones the checks loader accepts
         for block in checks[1:]:
             gate._parse_checks(miniyaml.loads(block), ())

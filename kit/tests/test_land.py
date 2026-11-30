@@ -731,7 +731,7 @@ class MergeTests(LandBase):
             put(kept / task, "20261125T101010Z-test.digest", "# kept log\n")
         code, out, err = self.pk("merge", TASK)
         self.assertEqual((code, err), (0, ""), out)
-        self.assertIn(f"kept logs: removed 2 file(s) of {TASK}", out.splitlines())
+        self.assertIn(f"kept logs: removed 3 file(s) of {TASK}", out.splitlines())
         self.assertFalse((kept / TASK).exists())
         self.assertEqual(sorted(os.listdir(kept / T2)), ["20261125T101010Z-test.digest", "20261125T101010Z-test.log"])
 

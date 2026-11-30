@@ -194,3 +194,10 @@ tiers:
 #       - /tmp/agent-scratch/this-project
 #     kill_grace_seconds: 5
 #     drift: note
+# Optional (0.8.0, KF-79): how the gate classes a failed run. A step that reached its limit, or whose output matches a
+# pattern here, is a timeout, and the gate exits 75 (retryable) instead of 1; so does a missing tool, a killed step or
+# a full disk (infra). Patterns are regular expressions. For example:
+#
+#   gate_runs:
+#     timeout_patterns:
+#       - 'panic: test timed out after'

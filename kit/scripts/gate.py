@@ -84,6 +84,7 @@ import stale as stale_module
 import status as status_module
 import store
 import miniyaml
+import outcome
 from common import (KitError, drop_bom, find_root, git, read_json, read_text, read_yaml, run_argv, tracking,
                     utc_now, write_json)
 from register import GATE_ID, GATE_SHAPE
@@ -99,7 +100,8 @@ CHECK_KEYS = ("build", "test", "scan", "compile_check", "extra_gate")
 ALL_KEYS = CHECK_KEYS + ("parallel_steps", "guarded_files", "tiers", "drift", "evidence", "progress", "merge",
                          "research", "remote",  # drift, progress: `pk drift` only; research, remote: their commands (0.6.0)
                          "step_timeout", "lock", "e2e", "secret_scan",  # 0.6.1: KF-50, KF-52, KF-53, KF-21 and KF-55
-                         "processes")  # 0.6.2, KF-60: pk sweep and pk drift's D9 only
+                         "processes",  # 0.6.2, KF-60: pk sweep and pk drift's D9 only
+                         "gate_runs")  # 0.8.0, KF-79: the outcome classes (timeout_patterns)
 TIMED_STEPS = ("build", "compile_check", "test", "scan", "extra_gate", "plan", "e2e")  # step_timeout's steps (0.6.1)
 STEP_TIMEOUT_KEYS = ("default", *TIMED_STEPS, "scale")
 SCALE_KEYS = ("steps", "margin", "floor", "cap")
@@ -377,6 +379,7 @@ def _parse_checks(data, require: tuple[str, ...]) -> dict:
     import sweep  # late, like drift: read by pk sweep and pk drift alone (0.6.2)
 
     checks["processes"] = sweep.parse(data.get("processes"))
+    checks["gate_runs"] = outcome.parse(data.get("gate_runs"))
     for key in require:
         if not checks[key]:
             raise KitError(f"checks.yaml: {key} must list at least one command")
@@ -731,6 +734,22 @@ def _failure_tail(step: str, header: str, output: str, shown: list[str] | None =
 
 # --- running steps -----------------------------------------------------------------
 
+_FAILURE: dict | None = None  # 0.8.0, KF-79: {step, argv, code, cls, reason} of the first failed command of this run
+_PATTERNS: list = []  # checks.yaml gate_runs.timeout_patterns, set at the start of each gate
+_REFUSED_AT = "gate"  # the check that refused this run when no step failed (0.8.0)
+_PASSED: tuple | None = None  # (kind, branch, sha): a gate body that passed; its wrapper prints the OK line last
+_LOCAL = threading.local()  # the failure the current thread's last step recorded (the parallel steps' threads)
+
+
+def _fail(step: str, argv: list[str], code: int, output: str) -> None:
+    """Record the class of a failed command (0.8.0, KF-79); the first failure of a run is the one kept."""
+    global _FAILURE
+    cls, reason = outcome.classify(step, argv, code, output, _PATTERNS)
+    failure = {"step": step, "argv": list(argv), "code": code, "cls": cls, "reason": reason}
+    _LOCAL.failure = failure
+    if _FAILURE is None:
+        _FAILURE = failure
+
 def _step_lines(step: str, commands: list[tuple[list[str], int]], cwd: Path, env: dict | None = None,
                 sink: list | None = None, timeout: int = STEP_TIMEOUT,
                 recorded: list | None = None) -> tuple[bool, list[str]]:
@@ -760,6 +779,7 @@ def _step_lines(step: str, commands: list[tuple[list[str], int]], cwd: Path, env
             sink.append({"argv": list(argv), "exit": code, "output": output})
         if code == expect:
             continue
+        _fail(step, argv, code, output)
         if code == 127:
             return False, [*lines, f"FAILED: {step} missing tool: {argv[0]}"]
         lines.append(f"FAILED: {step} {' '.join(argv)} ({exit_text(code)})")
@@ -818,18 +838,24 @@ def _run_parallel(checks: dict, cwd: Path, steps: tuple[str, ...] = PARALLEL_STE
     """
     results: dict = {}
 
+    failures: dict = {}
+
     def work(step: str) -> None:
+        _LOCAL.failure = None
         try:
             results[step] = _step_lines(step, _commands(checks[step]), cwd, sink=sink if step == "test" else None,
                                         timeout=step_limit(checks, step))
         except BaseException as exc:  # re-raised in the calling thread, in step order
             results[step] = exc
+        failures[step] = _LOCAL.failure
 
     threads = [threading.Thread(target=work, args=(step,), name=f"pk-gate-{step}", daemon=True) for step in steps]
     for thread in threads:
         thread.start()
     for thread in threads:
         thread.join()
+    global _FAILURE
+    _FAILURE = next((failures[step] for step in steps if failures.get(step) is not None), _FAILURE)  # 0.8.0: in step order
     for step in steps:
         result = results[step]
         if isinstance(result, BaseException):
@@ -1624,20 +1650,70 @@ def ext_steps(gate: str, root: Path, checks: dict, task_id: str, branch: str, he
     return 0
 
 
+def _concluded(root: Path, task_id: str | None, kind: str, branch, run) -> int:
+    """Run a gate body, then print its outcome line and, when it passed, the `OK:` line last (0.8.0, KF-79).
+
+    The class is the first failed step's (`_FAILURE`), else `refused`. The record goes beside the kept logs (never
+    when the branch names no task), a retryable class that repeats at the same head, main and step becomes `test`,
+    and the exit code is 75 for `infra` and `timeout`, else 1. An exception from `run` is not an outcome.
+    """
+    global _FAILURE, _PATTERNS, _REFUSED_AT, _PASSED
+    _FAILURE, _PATTERNS, _REFUSED_AT, _PASSED = None, [], "gate", None
+    code = run()
+    try:
+        head = _branch_head(root, branch)
+    except KitError:
+        head = ""
+    try:
+        main = git(root, "rev-parse", MAIN_REF)
+    except KitError:
+        main = ""
+    if code == 0:
+        rec = outcome.record(task_id=task_id or "", kind=kind, result="pass", cls="none", step="", reason="",
+                             head=head, main=main, where="local")
+    else:
+        failure = _FAILURE
+        rec = outcome.record(task_id=task_id or "", kind=kind, result="fail",
+                             cls=failure["cls"] if failure else "refused", step=failure["step"] if failure
+                             else _REFUSED_AT, reason=failure["reason"] if failure else "the gate refused the run",
+                             head=head, main=main, where="local")
+    try:
+        common = Path(git(root, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+        if task_id:
+            rec = outcome.demote_repeat(common, task_id, rec)
+            outcome.write(common, task_id, rec)
+    except (KitError, OSError, ValueError):
+        pass  # no outcome file; the line and the exit code stand
+    _out(outcome.line(rec))
+    if code == 0 and _PASSED is not None:
+        _print_ok(*_PASSED)
+    return outcome.exit_code(rec)
+
+
 def handback(root, task_id: str, branch: str, worktree=None, no_reuse: bool = False) -> int:
     """The hand-back gate; 0 and a final `OK:` line only when every step passed.
 
     `no_reuse` runs the test step and produce.py even when `evidence.reuse_unchanged_code` would reuse a record.
+    From 0.8.0 (KF-79) it prints `gate outcome: ...` before the `OK:` line and exits 75 for an `infra` or `timeout`
+    failure, 1 for the rest.
     """
     root = Path(root).resolve()
+    return _concluded(root, task_id, "handback", branch,
+                      lambda: _handback(root, task_id, branch, worktree, no_reuse))
+
+
+def _handback(root: Path, task_id: str, branch: str, worktree, no_reuse: bool) -> int:
+    global _PATTERNS, _REFUSED_AT, _PASSED
     if not _ext_ready(root, "the hand-back gate"):
         return 1
     _task_branch(task_id, branch)
     sha = _branch_head(root, branch)
     wt = _task_worktree(root, task_id, branch, worktree)
     checks = load_checks_at(root, MAIN, require=("build", "test", "scan"))
+    _PATTERNS = checks["gate_runs"]["timeout_patterns"]
     guarded = _guarded_changes(root, task_id, branch, MAIN, checks["guarded_files"])
     if guarded:
+        _REFUSED_AT = "guarded_files"
         _out(f"FAILED: guarded files changed: {', '.join(guarded)}")
         return 1
     meta = task_meta(root, task_id)
@@ -1665,7 +1741,7 @@ def handback(root, task_id: str, branch: str, worktree=None, no_reuse: bool = Fa
         _out(f"FAILED: {branch} moved during the gate")
         return 1
     _deferred_lines(wt, task_id, branch)
-    _print_ok("handback", branch, sha)
+    _PASSED = ("handback", branch, sha)
     return 0
 
 
@@ -1742,15 +1818,31 @@ def merge_check(root, branch: str, inspected: str | None = None, suite: bool = T
     `suite=False` is for a member of an integration round whose combined tree already passed every command
     (`land.py` checks that before it asks): the guarded-file, tier, inspection and identity checks and the trial
     merge still run, the commands do not, and no `OK:` line is printed, because this is not a merge check.
+
+    From 0.8.0 (KF-79) a full check prints `gate outcome: ...` before the `OK:` line and exits 75 for an `infra` or
+    `timeout` failure, 1 for the rest; the record is written for the task the branch names.
     """
     root = Path(root).resolve()
+    if not suite:
+        return _merge_check(root, branch, inspected, suite)
+    try:
+        task_id = _branch_task(branch)
+    except KitError:
+        task_id = None  # no outcome file; the check itself refuses the branch
+    return _concluded(root, task_id, "merge", branch, lambda: _merge_check(root, branch, inspected, suite))
+
+
+def _merge_check(root: Path, branch: str, inspected: str | None, suite: bool) -> int:
+    global _PATTERNS, _REFUSED_AT, _PASSED
     if not _ext_ready(root, "the merge check"):
         return 1
     task_id = _branch_task(branch)
     sha = _branch_head(root, branch)
     checks = load_checks_at(root, MAIN, require=("build", "test", "scan"))
+    _PATTERNS = checks["gate_runs"]["timeout_patterns"]
     guarded = _guarded_changes(root, task_id, branch, MAIN, checks["guarded_files"])
     if guarded:
+        _REFUSED_AT = "guarded_files"
         _out(f"FAILED: guarded files changed: {', '.join(guarded)}")
         return 1
     meta = task_meta(root, task_id)
@@ -1796,7 +1888,7 @@ def merge_check(root, branch: str, inspected: str | None = None, suite: bool = T
     if not suite:
         _out(f"round member {branch}: guarded files, tier, definition and trial merge hold at {sha}")
         return 0
-    _print_ok("merge", branch, sha)
+    _PASSED = ("merge", branch, sha)
     return 0
 
 

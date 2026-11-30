@@ -730,8 +730,9 @@ class EndToEndTests(unittest.TestCase):
     def test_gate_fails_with_missing_tool_without_gitleaks(self):
         project = Project(self.base, with_gitleaks=False)
         project.prepare()
-        gate = project.pk("gate", "handback", TASK, "--branch", BRANCH, expect=1, env=project.gate_env)
+        gate = project.pk("gate", "handback", TASK, "--branch", BRANCH, expect=75, env=project.gate_env)  # 0.8.0: infra
         self.assertIn("FAILED: scan missing tool: gitleaks", gate.stdout)
+        self.assertIn("gate outcome: fail, infra (missing tool: gitleaks) at scan", gate.stdout)
         self.assertEqual([ln for ln in gate.stdout.splitlines() if ln.startswith("OK: ")], [])
         self.assertIsNone(project.latest())
 
@@ -773,7 +774,8 @@ class EndToEndTests(unittest.TestCase):
                                                                         BRANCH).stdout)
         # The controller's merge check is the independent gate run, and it refuses the branch.
         check = project.pk("gate", "merge-check", "--branch", BRANCH, expect=1, env=project.gate_env)
-        self.assertEqual(check.stdout, "FAILED: guarded files changed: requirements.txt\n")
+        self.assertEqual(check.stdout, "FAILED: guarded files changed: requirements.txt\n"
+                                       "gate outcome: fail, refused (the gate refused the run) at guarded_files\n")
         # The same branch with a rejecting acceptance cannot be marked done either.
         acceptance = {"task_id": TASK, "decision": "rejected", "evidence_sha256": sha256_file(wt / record),
                       "source_commit": gated, "accepted_at": utc_now(), "role": "qa", "commands": [],

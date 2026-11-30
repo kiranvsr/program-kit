@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.8.0
+
+Agents misread a failed gate: a missing tool, a killed step, a full disk or a step that ran out of time looked the same as a failing test, so work was sent back for fixes it did not need, or retried by hand without a rule for when to stop. 0.8.0 makes the gate say what kind of failure it was. Backward compatible except for one exit code: a failure of the retryable kinds exits 75 where it exited 1.
+
+What changed:
+
+- Outcome classes (KF-79, new `kit/scripts/outcome.py`). `pk gate handback` and the merge check classify every run as `none` (passed), `test`, `refused` (a rule the gate checks, such as a guarded file), `infra` (a missing tool, a step killed by SIGKILL or SIGTERM, "No space left on device" or "Cannot allocate memory" in the output) or `timeout` (a step reached its limit, or its output matched `gate_runs.timeout_patterns` in `checks.yaml`, new and optional). One line prints before the `OK:` line or after the last failure lines: `gate outcome: pass` or `gate outcome: fail, timeout (step limit reached) at test`. The exit code is 75 for `infra` and `timeout` and 1 for the other failures. A retryable failure that repeats at the same head, main and step becomes `test` the second time. Each run writes `<git common dir>/pk-logs/<ID>/<stamp>-outcome.json` beside the kept logs. A passing run still ends with the `OK:` line.
+- Docs: DESIGN sections 5 and 9.3, playbook 08 (exit 75 against exit 1) and a commented `gate_runs` example in `kit/templates/checks.yaml`.
+- Tests: new `test_outcome.py`; `test_gate.py` expects the outcome line where it compared a whole refusal output.
+
 ## 0.7.7
 
 The hand-back gate's later steps ran in a tree no preparer touched, from a programme whose extension links `ui/node_modules` and MinIO `*.tar` archives into the trees the kit makes: its gate's build passed in the prepared trial merge, then the test step failed in the task worktree with "missing tool: ui/node_modules/.bin/tsc" (exit 127), and a fixture verifier rejected the evidence. `prepare_tree_step(..., "handback")` prepared only the trial merge, where the build and compile check run (`gate._run_steps`); `_late_and_evidence` then ran test, scan and extra gate (`_run_late_steps`), e2e, the PLAN commands and `produce.py` in the task worktree, and the extensions' gate steps got it as `ctx.path`. Backward compatible: without extensions, or without a preparer, nothing changes and nothing new is printed.

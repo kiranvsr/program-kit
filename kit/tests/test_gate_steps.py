@@ -62,7 +62,7 @@ class StepLimitRunTests(HandbackBase):
     def test_the_test_step_runs_under_its_own_limit(self):
         self.set_checks(test=[[PY, "-c", "import time; time.sleep(5)"]], step_timeout={"test": 1})
         rc, out = self.merge_check()
-        self.assertEqual(rc, 1, out)
+        self.assertEqual(rc, 75, out)  # 0.8.0 (KF-79): a step that reached its limit is a retryable timeout
         self.assertIn("step limit: test 1 s (step_timeout in program/checks.yaml)", out)
         self.assertIn(f"FAILED: test {PY} -c import time; time.sleep(5) (exit 124)", out)
         self.assertIn("timed out after 1s", out)
