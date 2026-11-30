@@ -1,0 +1,117 @@
+import _paths  # noqa: F401  (must come first: puts kit/scripts/ on sys.path)
+import contextlib
+import io
+import os
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import pk
+import review
+from common import KitError
+from test_gate import GitBase, sh
+
+TASK = "P0-M01-S01-T01"
+LENS = "# Lens report: tenancy\n\nrow 1\n"
+CHALLENGE = "# Challenger report: P0-M01-S01-T01\n\npoint 1\n"
+
+
+class ReviewBase(GitBase):
+    def setUp(self):
+        super().setUp()
+        sh(self.root, "git", "config", "commit.gpgsign", "false")
+        (self.root / ".gitignore").write_text(".worktrees/\n")
+        folder = self.root / "program" / "tasks" / TASK
+        folder.mkdir(parents=True)
+        (folder / "SPEC.md").write_text("# Spec\n")
+        (folder / "PLAN.md").write_text("# Plan\n")
+        (folder / "lens-tenancy.md").write_text(LENS)
+        (folder / "challenge.md").write_text(CHALLENGE)
+        sh(self.root, "git", "add", "-A")
+        sh(self.root, "git", "commit", "-q", "-m", "init")
+        self.tree = self.root / ".worktrees" / f"{TASK.lower()}-blind"
+
+    def commit_notes(self, text):
+        (self.root / "program" / "notes.md").write_text(text)
+        sh(self.root, "git", "add", "-A")
+        sh(self.root, "git", "commit", "-q", "-m", "notes")
+
+    def cli(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
+                mock.patch("review.find_root", return_value=self.root):
+            code = pk.main(["review", *argv])
+        return code, out.getvalue(), err.getvalue()
+
+
+class BlindTests(ReviewBase):
+    def test_blind_tree_drops_lens_and_challenge_files(self):
+        path = review.blind(self.root, TASK)
+        self.assertEqual(path, self.tree)
+        folder = path / "program" / "tasks" / TASK
+        self.assertEqual(sorted(p.name for p in folder.iterdir()), ["PLAN.md", "SPEC.md"])
+        self.assertTrue((self.root / "program" / "tasks" / TASK / "lens-tenancy.md").exists())
+        self.assertEqual(sh(self.root, "git", "log", "--oneline").count("\n"), 1)  # nothing was committed
+
+    def test_cli_prints_the_tree_and_remove_takes_it_away(self):
+        code, out, _ = self.cli("blind", TASK)
+        self.assertEqual((code, out.strip()), (0, f"blind tree: {self.tree}"))
+        code, _, _ = self.cli("blind", TASK, "--remove")
+        self.assertEqual(code, 0)
+        self.assertFalse(self.tree.exists())
+
+    def test_tripwire_refuses_copied_lens_report_elsewhere_and_removes_tree(self):
+        self.commit_notes("intro\n" + LENS)
+        with self.assertRaises(KitError) as raised:
+            review.blind(self.root, TASK)
+        self.assertIn("verdict text in the blind tree: program/notes.md", str(raised.exception))
+        self.assertIn("rather than widening the markers", str(raised.exception))
+        self.assertFalse(self.tree.exists())
+        self.assertNotIn(self.tree.name, sh(self.root, "git", "worktree", "list"))
+
+    def test_tripwire_skips_binary_large_and_symlink(self):
+        base = self.root / "program"
+        (base / "binary.bin").write_bytes(b"\xff\xfe\n" + LENS.encode())
+        (base / "big.md").write_text(LENS + "x" * review.MAX_BYTES)
+        (base / "link.md").symlink_to(base / "tasks" / TASK / "lens-tenancy.md")
+        self.assertEqual(review.tripwire(self.root), [f"program/tasks/{TASK}/challenge.md",
+                                                      f"program/tasks/{TASK}/lens-tenancy.md"])
+        self.assertEqual(review.tripwire(self.root, markers=("# Spec",)), [f"program/tasks/{TASK}/SPEC.md"])
+
+    def test_marker_must_start_a_line(self):
+        self.commit_notes("see the line # Lens report: here\n")
+        self.assertTrue(review.blind(self.root, TASK).exists())
+
+    def test_existing_blind_tree_is_refused(self):
+        review.blind(self.root, TASK)
+        with self.assertRaises(KitError) as raised:
+            review.blind(self.root, TASK)
+        self.assertIn("already exists", str(raised.exception))
+        self.assertTrue(self.tree.exists())
+
+    def test_remove_refuses_tree_with_changes(self):
+        review.blind(self.root, TASK)
+        (self.tree / "program" / "tasks" / TASK / "review.md").write_text("findings\n")
+        with self.assertRaises(KitError) as raised:
+            review.remove_blind(self.root, TASK)
+        self.assertIn("review.md", str(raised.exception))
+        self.assertTrue(self.tree.exists())
+
+    def test_remove_refuses_tree_with_an_extra_deletion(self):
+        review.blind(self.root, TASK)
+        sh(self.tree, "git", "rm", "-q", f"program/tasks/{TASK}/SPEC.md")
+        with self.assertRaises(KitError):
+            review.remove_blind(self.root, TASK)
+        self.assertTrue(self.tree.exists())
+
+    def test_remove_without_a_tree_is_refused(self):
+        with self.assertRaises(KitError):
+            review.remove_blind(self.root, TASK)
+
+    def test_not_a_task_id(self):
+        with self.assertRaises(KitError):
+            review.blind(self.root, "nope")
+
+
+if __name__ == "__main__":
+    unittest.main()
