@@ -125,7 +125,7 @@ from common import KitError, find_root, git
 KEYS = ("host_env", "hosts_env", "dir", "dir_env", "lanes", "sizes", "setup", "env", "wrap", "lane_wrap", "workers",
         "keep_worktrees", "disk_warn_percent", "doctor")
 DOCTOR_KEYS = ("tools", "min_free_gb", "before_steps")
-TOOL_SECONDS = 20  # seconds a project tool probe of `pk remote doctor` may take on a lane (KF-83)
+TOOL_SECONDS = 60  # seconds a project tool probe of `pk remote doctor` may take on a lane (KF-83)
 DEFAULT_HOST_ENV = "PK_REMOTE_HOST"
 DEFAULT_SIZE = "default"  # the size of a lane given by its bare name (0.7.2)
 KINDS = ("gate", "plants", "run")  # the step kinds remote.sizes may name
@@ -1202,7 +1202,7 @@ if [ "${minfree:-0}" -gt 0 ]; then
   case "$kb" in ''|*[!0-9]*) echo "problem free space of $base is unknown (df failed)" ;;
     *) gb=$((kb / 1048576))
        if [ "$gb" -ge "$minfree" ]; then echo "ok free space $gb GiB"
-       else echo "problem free space $gb GiB is below min_free_gb $minfree"; fi ;;
+       else echo "problem only $gb GiB free under the base directory (remote.doctor.min_free_gb $minfree) — fix: free space on the host"; fi ;;
   esac
 fi
 case "${DOCKER_HOST:-}" in
@@ -1218,20 +1218,26 @@ echo pk-doctor-end
 """
 
 
-# Run before `_DOCTOR` (0.8.0, KF-83): `pk_tool <shown> <remedy> <argv...>` runs a project tool in each lane's checkout
+# Run before `_DOCTOR` (0.8.0, KF-83): `pk_tool <shown> <argv0> <remedy> <argv...>` runs a project tool in each lane's checkout
 # under `timeout` when the host has it (else a background watcher), and says `ok` or `problem` for the lane.
 _TOOLS = r"""
 command -v timeout >/dev/null 2>&1 && have_timeout=1 || have_timeout=
+command -v setsid >/dev/null 2>&1 && have_setsid=1 || have_setsid=
 pk_tool() {
-  shown=$1; remedy=$2; shift 2
+  shown=$1; argv0=$2; remedy=$3; shift 3
   for l in $lanes; do
     [ -d "$base/$l" ] || continue
     flag="${TMPDIR:-/tmp}/pk-tool-$$-$l"; rm -f "$flag"
     if [ -n "$have_timeout" ]; then
       (cd "$base/$l" && timeout -k 5 "$secs" "$@") >/dev/null 2>&1 </dev/null; c=$?
     else
-      set -m 2>/dev/null  # each background job leads its own process group, so the whole tool can be killed
-      (cd "$base/$l" && exec "$@") >/dev/null 2>&1 </dev/null & p=$!
+      # the tool leads its own process group, so the whole of it can be killed: setsid, else job control
+      if [ -n "$have_setsid" ]; then
+        (cd "$base/$l" && exec setsid "$@") >/dev/null 2>&1 </dev/null & p=$!
+      else
+        set -m 2>/dev/null
+        (cd "$base/$l" && exec "$@") >/dev/null 2>&1 </dev/null & p=$!
+      fi
       (sleep "$secs"; : >"$flag"; kill -s TERM -- "-$p" 2>/dev/null || kill -s TERM "$p"
        sleep 5; kill -s KILL -- "-$p" 2>/dev/null || kill -s KILL "$p") >/dev/null 2>&1 & w=$!
       set +m 2>/dev/null
@@ -1239,10 +1245,11 @@ pk_tool() {
       kill -s KILL -- "-$w" 2>/dev/null || kill -s KILL "$w" 2>/dev/null; wait "$w" 2>/dev/null
       [ -e "$flag" ] && c=124
     fi
+    [ -n "$have_timeout" ] && [ "$c" = 137 ] && c=124
     rm -f "$flag"
     fix=; [ -n "$remedy" ] && fix=" — fix: $remedy"
-    if [ "$c" = 0 ]; then printf '%s\n' "ok lane $l: $shown"
-    elif [ "$c" = 124 ]; then printf '%s\n' "problem lane $l: $shown timed out after $secs s$fix"
+    if [ "$c" = 0 ]; then printf '%s\n' "ok lane $l tool $argv0"
+    elif [ "$c" = 124 ]; then printf '%s\n' "problem lane $l: $shown timed out$fix"
     else printf '%s\n' "problem lane $l: $shown exited $c$fix"; fi
   done
 }
@@ -1253,7 +1260,8 @@ def _doctor_raw(settings: dict, lanes: list[str]) -> list[str] | None:
     """The `ok` and `problem` lines of one host's checks for `lanes` from one ssh call, each as `ok <what>` or
     `problem <what>`; None when the host does not answer."""
     doc = settings.get("doctor") or {}
-    tools = [f"pk_tool {_q(shlex.join(tool['argv']))} {_q(tool.get('remedy') or '')} {shlex.join(tool['argv'])}"
+    tools = [f"pk_tool {_q(shlex.join(tool['argv']))} {_q(tool['argv'][0])} {_q(tool.get('remedy') or '')} "
+             f"{shlex.join(tool['argv'])}"
              for tool in doc.get("tools") or []]
     script = "\n".join([*_exports(settings), f"base={_q(settings['base'])}",
                         'case "$base" in /*) ;; *) base="$(pwd)/$base" ;; esac',
@@ -1295,7 +1303,7 @@ def _preflight_stop(root: Path, settings: dict, lane: str, kind: str, ident: str
         return None
     for problem in problems:
         _say(f"preflight {_label(settings)}:{lane}: {problem}")
-    reason = "preflight: " + "; ".join(problems[:3]) + (f" (and {len(problems) - 3} more)" if len(problems) > 3 else "")
+    reason = f"preflight: {problems[0]}"
     then = "the lane is not ready, so nothing was pushed: fix it (pk remote doctor), then run the step again"
     if kind == "gate":
         return _infra(root, settings, lane, ident, head, main, reason, then)

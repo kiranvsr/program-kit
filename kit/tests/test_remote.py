@@ -1068,15 +1068,18 @@ class Preflight(TwoHosts):
     def test_doctor_ok_tool(self):
         self.write_section(doctor={"tools": [{"argv": [PY, "--version"], "remedy": "install python"}]})
         result = self.pk("doctor")
-        self.assertIn("host PK_A: ok lane big: ", result.stdout)
+        self.assertIn("host PK_A: ok lane big tool ", result.stdout)
         self.assertNotIn("install python", result.stdout)
 
-    def without_timeout(self):
-        """The doctor script as a host without a `timeout` command runs it (the watcher branch)."""
+    def without_timeout(self, setsid=False):
+        """The doctor script as a host without a `timeout` command (and, unless `setsid`, without `setsid`) runs it."""
         from unittest import mock
-        line = "command -v timeout >/dev/null 2>&1 && have_timeout=1 || have_timeout="
-        self.assertIn(line, remote._TOOLS)
-        return mock.patch.object(remote, "_TOOLS", remote._TOOLS.replace(line, "have_timeout="))
+        text = remote._TOOLS
+        for name in ("timeout",) + (() if setsid else ("setsid",)):
+            line = f"command -v {name} >/dev/null 2>&1 && have_{name}=1 || have_{name}="
+            self.assertIn(line, text)
+            text = text.replace(line, f"have_{name}=")
+        return mock.patch.object(remote, "_TOOLS", text)
 
     def test_tool_probe_that_sleeps_reports_timed_out(self):
         from unittest import mock
@@ -1085,7 +1088,7 @@ class Preflight(TwoHosts):
             started = time.monotonic()
             problems = remote.preflight(host, "big")
         self.assertLess(time.monotonic() - started, 15)
-        self.assertEqual(problems, ["lane big: sleep 20 timed out after 1 s \u2014 fix: stop sleeping"])
+        self.assertEqual(problems, ["lane big: sleep 20 timed out \u2014 fix: stop sleeping"])
 
     def test_probe_that_ignores_term_is_killed_in_its_group(self):
         from unittest import mock
@@ -1096,7 +1099,7 @@ class Preflight(TwoHosts):
             problems = remote.preflight(host, "big")
         self.assertLess(time.monotonic() - started, 20)
         self.assertEqual(len(problems), 1, problems)
-        self.assertIn("timed out after 1 s", problems[0])
+        self.assertIn(" timed out", problems[0])
 
     def test_a_tools_own_exit_143_is_not_a_timeout(self):
         settings, host = self.doctor_on(tools=[{"argv": ["sh", "-c", "exit 143"]}])
@@ -1111,7 +1114,7 @@ class Preflight(TwoHosts):
         (self.bin / "timeout").write_text(
             '#!/bin/sh\necho "$*" >> "$FAKE_TIMEOUT_LOG"\n[ "$1" = -k ] && shift 2\ns=$1; shift\n"$@" & p=$!\n'
             '(sleep "$s"; kill $p) >/dev/null 2>&1 & w=$!\nwait $p; c=$?; kill $w 2>/dev/null\n'
-            '[ $c = 143 ] && exit 124\nexit $c\n')
+            '[ $c = 143 ] && exit "${FAKE_TIMEOUT_EXIT:-124}"\nexit $c\n')
         (self.bin / "timeout").chmod(0o755)
         log = self.base / "timeout.log"
         self.env["FAKE_TIMEOUT_LOG"] = str(log)
@@ -1119,7 +1122,7 @@ class Preflight(TwoHosts):
                                                {"argv": [PY, "--version"]}])
         with mock.patch.object(remote, "TOOL_SECONDS", 1):
             problems = remote.preflight(host, "big")
-        self.assertEqual(problems, ["lane big: sleep 20 timed out after 1 s \u2014 fix: stop"])
+        self.assertEqual(problems, ["lane big: sleep 20 timed out \u2014 fix: stop"])
         self.assertIn("-k 5 1 sleep 20", log.read_text())
 
     def test_backslashes_in_a_remedy_and_argv_stay_literal(self):
@@ -1127,11 +1130,42 @@ class Preflight(TwoHosts):
         self.assertEqual(remote.preflight(host, "big"),
                          ["lane big: no-such-tool-xyz 'a\\nb' exited 127 \u2014 fix: C:\\new\\table"])
 
+    def test_the_timeout_branch_counts_exit_137_as_timed_out(self):
+        (self.bin / "timeout").write_text('#!/bin/sh\nexit 137\n')
+        (self.bin / "timeout").chmod(0o755)
+        settings, host = self.doctor_on(tools=[{"argv": ["sleep", "20"], "remedy": "stop"}])
+        self.assertEqual(remote.preflight(host, "big"), ["lane big: sleep 20 timed out \u2014 fix: stop"])
+
+    def test_tools_run_with_remote_env_exported(self):
+        settings, host = self.doctor_on(tools=[{"argv": ["sh", "-c", 'test "$LANE_FLAG" = on'], "remedy": "x"}])
+        self.assertEqual(remote.preflight(host, "big"), [])
+
+    def test_the_setsid_branch_gives_the_tool_its_own_group(self):
+        from unittest import mock
+        (self.bin / "setsid").write_text(
+            '#!/bin/sh\necho "$*" >> "$FAKE_SETSID_LOG"\n'
+            'exec python3 -c \'import os, sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])\' "$@"\n')
+        (self.bin / "setsid").chmod(0o755)
+        log, pidfile = self.base / "setsid.log", self.base / "child.pid"
+        self.env["FAKE_SETSID_LOG"] = str(log)
+        tool = ["sh", "-c", f"trap '' TERM; sleep 30 & echo $! > {pidfile}; wait"]
+        settings, host = self.doctor_on(tools=[{"argv": tool}])
+        with mock.patch.object(remote, "TOOL_SECONDS", 1), self.without_timeout(setsid=True):
+            problems = remote.preflight(host, "big")
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn(" timed out", problems[0])
+        self.assertIn("sh -c", log.read_text())
+        child = int(pidfile.read_text())
+        self.addCleanup(lambda: subprocess.run(["kill", "-9", str(child)], capture_output=True))
+        time.sleep(0.5)
+        self.assertNotEqual(subprocess.run(["kill", "-0", str(child)], capture_output=True).returncode, 0,
+                            "the tool's child outlived the kill of its group")
+
     def test_min_free_gb_problem(self):
         settings, host = self.doctor_on(min_free_gb=999999)
         problems = remote.preflight(host, "big")
         self.assertEqual(len(problems), 1, problems)
-        self.assertRegex(problems[0], r"^free space \d+ GiB is below min_free_gb 999999")
+        self.assertRegex(problems[0], r"^only \d+ GiB free under the base directory \(remote.doctor.min_free_gb 999999\) \u2014 fix: free space on the host$")
         settings, host = self.doctor_on(min_free_gb=1)
         self.assertEqual(remote.preflight(host, "big"), [])
 
@@ -1158,7 +1192,8 @@ class Preflight(TwoHosts):
         self.assertEqual(sh(self.homes / "alpha-host" / "lanes" / "repo.git", "git", "for-each-ref"), before)
         got = outcome.latest(self.root / ".git", TASK)
         self.assertEqual((got["class"], got["kind"], got["where"]), ("infra", "remote", "PK_A:big"))
-        self.assertTrue(got["reason"].startswith("preflight: "), got["reason"])
+        self.assertTrue(got["reason"].startswith("preflight: lane big: no-such-tool-xyz --version exited 127"),
+                        got["reason"])
         self.assertIn("link node_modules", got["reason"])
         self.assertIn("gate outcome: fail, infra", result.stderr)
 
