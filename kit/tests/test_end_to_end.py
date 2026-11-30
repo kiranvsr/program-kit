@@ -543,6 +543,10 @@ class EndToEndTests(unittest.TestCase):
         self.assertIn("already holds kit work",
                       project.pk("adopt", project.repo / "program" / "register.yaml", "--dry-run", expect=1).stderr)
         self.assertEqual(project.git("status", "--porcelain"), "")
+        # 0.8.0: no lessons registered yet, and no options key for the task until pk review options writes one
+        self.assertEqual(project.pk("lesson", "list").stdout, "no lessons\n")
+        self.assertEqual(project.pk("review", "options", TASK, "--reveal").stdout, f"no options key for {TASK}\n")
+        self.assertEqual(project.git("status", "--porcelain"), "")
         project.pk("init", expect=1)  # program/ exists: init refuses to overwrite it
 
         pk.build_parser()  # fills pk.COMMANDS: only init and doctor register at import, the rest when it is built
