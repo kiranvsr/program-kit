@@ -36,6 +36,13 @@ This release is about wasting less: fewer re-runs, fewer wrong fixes, less time 
 
 - **Missing cost rows are flagged.** `pk cost check` lists finished tasks that are missing the cost records their tier expects (for example a QA run with no recorded cost), so cost reports are complete. Role spellings such as `spec-qa` are understood.
 
+### Other changes you may notice
+
+- `pk spec precheck` now reports guarded files in a task's scope (projects that list guarded files may see new findings).
+- `pk cost add` notes a role outside the known list.
+- A remote gate whose host cannot be reached exits 75 instead of 255.
+- The reading limits for the controller and QA briefs rose slightly to fit the new guidance.
+
 ### Turning it on
 
 All new behaviour is off until you add it to `program/checks.yaml`:
@@ -52,7 +59,7 @@ The lessons register, the blind review, anonymised options and the spec-time che
 
 ### Upgrading from 0.7.7
 
-`sh install.sh /path/to/your-repo --upgrade`. Nothing in `program/` has to change. One behaviour change: a gate that fails for an infrastructure reason or a timeout now exits 75 instead of 1. If a script of yours treats any non-zero exit as "the code is broken", let it retry on 75.
+`sh install.sh /path/to/your-repo --upgrade`. Nothing in `program/` has to change. One behaviour change: a gate that fails for an infrastructure reason or a timeout now exits 75 instead of 1, and a remote gate whose host cannot be reached exits 75 instead of 255. If a script of yours treats any non-zero exit as "the code is broken", let it retry on 75.
 
 ## 0.7.7
 

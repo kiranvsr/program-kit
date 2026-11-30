@@ -4,7 +4,7 @@
 `blind <ID>` gives spec QA a tree for its blind phase 1 (KF-84): a detached worktree of main,
 `<root>/.worktrees/<id lowercased>-blind`, in which the lens and challenger reports of the task are deleted
 (`git rm`, never committed, so the deletions live in that tree alone). Spec QA must write its findings before it
-reads any report; the tree makes that structural instead of a promise. A tripwire then reads every regular file
+reads any report; the tree removes the reports from what spec QA can see by accident, while the SPEC and PLAN under review are read from the controller's checkout and `review.md` is written outside the tree. A tripwire then reads every regular file
 under `program/` of the tree for a verdict marker at the start of a line; a copy of a report anywhere else in the
 docs (a pasted copy, a committed scratch report) makes the command refuse, remove the tree and name the file.
 Markers are never widened to make a refusal go away: find how the text got there.

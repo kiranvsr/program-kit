@@ -199,5 +199,7 @@ tiers:
 # a full disk (infra). Patterns are regular expressions. For example:
 #
 #   gate_runs:
+#     # resume_passed_steps: true  # with it on, no later step may rely on files an earlier step wrote into the
+#     #                            # trial (a resumed build does not run again); then use --no-resume
 #     timeout_patterns:
 #       - 'panic: test timed out after'
