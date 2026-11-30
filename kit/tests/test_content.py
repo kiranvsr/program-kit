@@ -418,6 +418,32 @@ class RuleFilePointerTests(unittest.TestCase):
             self.assertTrue((RULES_DIR / name).is_file(), f"{path} points to kit/rules/{name}, which does not exist")
 
 
+class RisksAndRedRunTests(unittest.TestCase):
+    """KF-85: the implementer is told the task's risks and shows the first failing run of its new tests."""
+
+    def test_implementer_report_has_red_first(self):
+        report = read(BRIEF_DIR / "implementer.md").split("## Report shape", 1)[1].split("```")[1]
+        lines = report.strip().splitlines()
+        headings = [line.split()[1] for line in lines if line.startswith("## ")]
+        self.assertIn("Red", report)
+        self.assertIn("## Red first", report)
+        index = next(i for i, line in enumerate(lines) if line.startswith("## Red first"))
+        self.assertTrue(lines[index - 1].startswith("## Commands"))
+        self.assertLess(len(lines), 25)
+        self.assertTrue(headings)
+
+    def test_qa_brief_checks_red_first(self):
+        text = read(BRIEF_DIR / "qa.md")
+        self.assertIn("`## Red first`", text)
+        self.assertRegex(text, r"missing or empty while the task adds tests")
+
+    def test_controller_and_execute_dispatch_carry_risks(self):
+        for path in (BRIEF_DIR / "controller.md", PLAYBOOK_DIR / "08_execute.md"):
+            text = read(path)
+            self.assertIn("`Risks:`", text, path.name)
+            self.assertIn("Review Focus", text, path.name)
+
+
 class ReadingSizeTests(unittest.TestCase):
     """A role reads only what its role needs, the hand-off playbook says which files and how big, and it is true."""
 
