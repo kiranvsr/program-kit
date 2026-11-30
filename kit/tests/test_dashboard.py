@@ -61,6 +61,7 @@ class DashboardTests(unittest.TestCase):
         self.assertIn("<th>Last gate</th>", page)
         self.assertIn("infra at test<br><span class=meta>PK_A:big, ", page)
         self.assertEqual(page.count("infra at test"), 1)  # T2 is not in flight
+        self.assertEqual(dashboard.render(self.root)[0], page)  # same state, same bytes, outcome file present
 
     def test_the_same_state_gives_the_same_bytes_and_nothing_tracked_changes(self):
         run_cli("dashboard", self.root, "dashboard", str(self.out))

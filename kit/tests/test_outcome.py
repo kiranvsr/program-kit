@@ -251,7 +251,10 @@ class HandbackOutcome(HandbackBase):
         self.assertEqual(json.loads(files[0].read_text())["task"], TASK)
 
 
-class GateOutcomeCommand(HandbackOutcome):
+class GateOutcomeCommand(HandbackBase):
+    def common(self):
+        return Path(gate.git(self.root, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+
     def run_outcome(self, *extra):
         import io
         import contextlib
@@ -274,6 +277,7 @@ class GateOutcomeCommand(HandbackOutcome):
 
     def test_gate_outcome_without_any_prints_none(self):
         self.assertEqual(self.run_outcome(), (0, f"no gate outcome for {TASK}\n"))
+        self.assertEqual(self.run_outcome("--json"), (0, "null\n"))
 
 
 if __name__ == "__main__":

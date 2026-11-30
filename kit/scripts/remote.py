@@ -586,6 +586,9 @@ def _lane_script(settings: dict, lane_name: str, owner: str, main_sha: str, body
         "echo $? > \"$tmp/rc\"; } | while IFS= read -r line; do printf '%s %s\\n' \"$(date -u +%H:%M:%S)\" "
         "\"$line\"; done | tee -a \"$log\"",
         "rc=$(cat \"$tmp/rc\" 2>/dev/null || echo 1)",
+        # only ssh itself may exit 255 (the caller reads it as an unreachable lane): a body's 255 becomes 1
+        f"if [ \"$rc\" = {SSH_FAILED} ]; then rc=1; echo \"$(date -u +%Y-%m-%dT%H:%M:%SZ) note: exit {SSH_FAILED} "
+        f"is not ssh's; reported as 1\" >> \"$log\"; fi",
         f"echo \"$(date -u +%Y-%m-%dT%H:%M:%SZ) end {owner} exit $rc\" >> \"$log\"",
         "exit \"$rc\"",
     ])
@@ -879,8 +882,7 @@ def _unreachable(root: Path, settings: dict, lane: str, task_id: str, head: str,
     return outcome.EXIT_RETRYABLE
 
 
-def _lane_outcome(root: Path, settings: dict, lane: str, task_id: str, stamp: str, code: int, head: str,
-                  main: str) -> None:
+def _lane_outcome(root: Path, settings: dict, lane: str, task_id: str, stamp: str) -> None:
     """Copy this run's outcome record back from the lane as `<VAR>-<lane>-<stamp>-outcome.json` beside the kept logs,
     its `where` now `<VAR>:<lane>`."""
     listing = (f"{{ d=\"$(git rev-parse --git-common-dir)\"/{keptlogs.DIR}/{_q(task_id)}; if [ -d \"$d\" ]; then "
@@ -904,9 +906,13 @@ def _lane_outcome(root: Path, settings: dict, lane: str, task_id: str, stamp: st
         except ValueError as exc:
             _say(f"the lane's gate outcome {base} is not readable: {exc}")
             continue
-        here.mkdir(parents=True, exist_ok=True)
         target = here / f"{var}-{lane}-{base}"
-        _write_new(target, data, None)
+        try:
+            here.mkdir(parents=True, exist_ok=True)
+            _write_new(target, data, None)
+        except OSError as exc:
+            _say(f"gate outcome file: none ({gate._show(exc)})")
+            continue
         _say(f"gate outcome copied to {target}")
 
 
@@ -1026,7 +1032,7 @@ def _step(root: Path, settings: dict, task_id: str, branch: str, kind: str, pk_a
     for path in written:
         _say(f"copied back {path}")
     if kind == "gate":
-        _lane_outcome(root, settings, lane, task_id, stamp, proc.returncode, head, main_sha)
+        _lane_outcome(root, settings, lane, task_id, stamp)
     if kind == "gate" and proc.returncode != 0:
         _kept_digests(root, settings, lane, task_id, stamp)
     if kind == "plants" and written:

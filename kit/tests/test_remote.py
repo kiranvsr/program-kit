@@ -984,6 +984,9 @@ print(outcome.line(rec))
 sys.exit(outcome.exit_code(rec))
 """
 
+# The same stand-in, but the lane command ends with status 255 (a wrapper or a step can: only ssh itself may).
+FAKE_255_GATE = FAKE_INFRA_GATE.replace("sys.exit(outcome.exit_code(rec))", "sys.exit(255)")
+
 
 class Outcomes(TwoHosts):
     """KF-79: the lane's gate outcome comes back; a lane that does not answer is an infra outcome here."""
@@ -1005,6 +1008,28 @@ class Outcomes(TwoHosts):
         self.assertEqual(len(files), 1)
         self.assertRegex(files[0], r"^PK_A-big-[0-9]{8}T[0-9]{6}Z-outcome\.json$")
         self.assertIn("gate outcome copied to", result.stderr)
+
+    def test_a_lane_command_that_exits_255_is_not_an_unreachable_lane(self):
+        import outcome
+        (self.root / "fake_gate.py").write_text(FAKE_255_GATE)
+        self.write_section(wrap=["python3", "fake_gate.py"])
+        result = self.pk("gate", TASK, "--host", "PK_A", "--lane", "big")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertNotIn("unreachable", result.stdout + result.stderr)
+        got = outcome.latest(self.common, TASK)
+        self.assertEqual((got["where"], got["kind"]), ("PK_A:big", "handback"))  # the lane's own record came back
+        log = (self.lane("alpha-host", "big").parent / "big.log").read_text()
+        self.assertIn("exit 255 is not ssh's", log)
+
+    def test_a_local_write_failure_is_said_and_the_lane_exit_stands(self):
+        ro = self.common / "pk-logs" / TASK
+        ro.mkdir(parents=True)
+        ro.chmod(0o555)
+        self.addCleanup(ro.chmod, 0o755)
+        result = self.pk("gate", TASK, "--host", "PK_A", "--lane", "big")
+        self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
+        self.assertIn("gate outcome file: none (", result.stderr)
+        self.assertIn("remote: exit 75;", result.stderr)
 
     def test_ssh_255_writes_unreachable_infra_and_exits_75(self):
         import outcome

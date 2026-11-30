@@ -2218,7 +2218,9 @@ def _show_outcome(root, task_id: str, as_json: bool) -> int:
     """`pk gate outcome ID [--json]`: the task's latest gate outcome (0.8.0, KF-79); exits 0 with or without one."""
     common = Path(git(root, "rev-parse", "--path-format=absolute", "--git-common-dir"))
     rec = outcome.latest(common, task_id)
-    if rec is None:
+    if as_json and rec is None:
+        _out("null")
+    elif rec is None:
         _out(f"no gate outcome for {task_id}")
     elif as_json:
         _out(json.dumps(rec, sort_keys=True))  # one line: `_out` escapes control characters
@@ -2304,5 +2306,5 @@ def _configure(parser: argparse.ArgumentParser) -> None:
 
 
 def register(add_command) -> None:
-    add_command("gate", cmd_gate, help="gate runner: handback, merge-check, binding, rejudge, plants, claims, validate, outcome",
-                configure=_configure)
+    add_command("gate", cmd_gate, help="gate runner: handback, merge-check, binding, rejudge, plants, claims, validate, "
+                                       "outcome", configure=_configure)
