@@ -812,7 +812,7 @@ def _marked_step(step: str, commands: list[tuple[list[str], int]], cwd: Path, *,
 
     before = clean()
     label = stepmarks.key(step, commands, tree)
-    if before:
+    if before and stepmarks.head(state["wt"]) == tree["head"]:  # a branch that moved is not the tree of the mark
         mark = stepmarks.load(state["common"], task_id, label)
         if mark is not None and mark["step"] == step:
             if step == "test" and sink is not None:
@@ -928,12 +928,19 @@ def _run_late_steps(checks: dict, cwd: Path, skip: tuple[str, ...] = (), sink: l
                              timeout=step_limit(checks, step)) for step in steps)
 
 
+def _build_tree(tree: dict, trial: Path) -> dict | None:
+    """`tree` with the trial's tree object, or None when `git write-tree` gave none: build and compile_check then run
+    unmarked, never keyed without it."""
+    written = stepmarks.trial_tree(trial)
+    return {**tree, "trial": written} if written else None
+
+
 def _gate_step(step: str, checks: dict, cwd: Path, sink: list | None,
                tree: str = "tree") -> tuple[bool, list[str]]:
     """One of build, compile_check, test, scan, extra_gate as (passed, lines): through `_marked_step` while a gate
     resumes (KF-80), with the identity `_RESUME[tree]` (build and compile_check use `build_tree`)."""
     commands, timeout = _commands(checks[step]), step_limit(checks, step)
-    if _RESUME is None:
+    if _RESUME is None or _RESUME[tree] is None:
         return _step_lines(step, commands, cwd, sink=sink, timeout=timeout)
     return _marked_step(step, commands, cwd, task_id=_RESUME["task"], tree=_RESUME[tree], sink=sink,
                         timeout=timeout)
@@ -1560,7 +1567,7 @@ def _run_steps(checks: dict, task_id: str, wt: Path, trial: Path, authoritative:
             tree = None  # the branch moved since the gate began: nothing is resumed or marked
         if tree is not None:
             _RESUME = {"task": task_id, "wt": wt, "tree": tree,
-                       "build_tree": {**tree, "trial": stepmarks.trial_tree(trial)},
+                       "build_tree": _build_tree(tree, trial),
                        "common": Path(git(wt, "rev-parse", "--path-format=absolute", "--git-common-dir"))}
     try:
         return _run_steps_resuming(checks, task_id, wt, trial, authoritative, meta, no_reuse, e2e)

@@ -7,11 +7,11 @@ does not run that step again; it prints that it passed earlier. A mark is the fi
 
     <git common dir>/pk-logs/<ID>/steps/<key>.json      {key, step, at, where, entries}
 
-and its `<key>` is the sha256 of the step, its commands (argv and expected exit) and the tree's identity: the head merged,
-the main it was merged into (both read from the trial merge), the hash of main's `program/checks.yaml` and the kit's
-version at the head (build and compile_check add the trial's tree object). Ignored files and the environment or tool
-versions are not in the key. Any change of
-those, a dirty tree or a changed command gives another key, so an old mark is never read for a different tree.
+and its `<key>` is the sha256 of the step, its commands (argv and expected exit) and the tree's identity: the head
+merged and the main it was merged into (both read from the trial merge), the hash of main's `program/checks.yaml` and
+the kit's version at the head (build and compile_check add the trial's tree object). Ignored files and the environment
+or tool versions are not in the key. Any change of those, a dirty tree or a changed command gives another key, so an
+old mark is never read for a different tree.
 `pk merge` removes the folder with the task's other kept logs (`keptlogs.remove`).
 """
 from __future__ import annotations
@@ -47,8 +47,8 @@ def head(path: Path) -> str:
 
 
 def tree_identity(root: Path, wt: Path, trial: Path | None = None) -> dict | None:
-    """{head, main, checks, kit}: the worktree's head, main's head, the sha256 of main's `program/checks.yaml` and the
-    text of `kit/VERSION` at the head (empty text for one that is missing).
+    """The tree's identity {head, main, checks, kit}: the head merged, main's head, the sha256 of main's
+    `program/checks.yaml` and the text of `kit/VERSION` at the head (empty text for one that is missing).
 
     With `trial` (the trial merge the steps run on) main is the trial's HEAD and head its MERGE_HEAD, so the identity
     names what was merged and not what the refs say later; the worktree's HEAD must still be that head, else None
@@ -67,7 +67,7 @@ def tree_identity(root: Path, wt: Path, trial: Path | None = None) -> dict | Non
         raise KitError(f"cannot read program/checks.yaml of main: {exc}") from None
     if shown.returncode != 0:
         raise KitError("cannot read program/checks.yaml of main: " + shown.stderr.decode("utf-8", "replace").strip())
-    return {"head": head(wt), "main": main, "checks": hashlib.sha256(shown.stdout).hexdigest(),
+    return {"head": merged if trial else head(wt), "main": main, "checks": hashlib.sha256(shown.stdout).hexdigest(),
             "kit": (_git(wt, "show", "HEAD:kit/VERSION") or "").strip()}
 
 

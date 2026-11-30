@@ -2,6 +2,7 @@
 import _paths  # noqa: F401  (must come first: puts kit/scripts/ on sys.path)
 from _slow import skip_unless_slow
 import json
+import sys
 import shlex
 import unittest
 from pathlib import Path
@@ -240,7 +241,7 @@ class ResumeGateTests(HandbackBase):
         self.assertNotIn("step build: " + RESUMED, out)  # the build never ran on this main
         self.assertIn("step build: ok", out)
 
-    def test_an_unstaged_edit_or_untracked_file_in_the_trial_blocks_a_build_resume(self):
+    def test_an_unstaged_edit_in_the_trial_blocks_a_build_resume(self):
         self.first_failing_gate()
         self.flag.write_text("ok")
         real = gate.trial_merge
@@ -255,6 +256,47 @@ class ResumeGateTests(HandbackBase):
         self.assertEqual(rc, 0, out)
         self.assertIn("step build: ok", out)
         self.assertNotIn("step build: " + RESUMED, out)
+
+    def test_an_untracked_file_in_the_trial_blocks_a_build_resume(self):
+        self.first_failing_gate()
+        self.flag.write_text("ok")
+        real = gate.trial_merge
+
+        def dirty_trial(*args, **kwargs):
+            trial = real(*args, **kwargs)
+            put(trial, "stray.txt", "left behind\n")  # untracked file
+            return trial
+
+        with mock.patch.object(gate, "trial_merge", dirty_trial):
+            rc, out = self.handback()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("step build: ok", out)
+        self.assertNotIn("step build: " + RESUMED, out)
+
+    def test_a_mark_is_not_read_when_the_worktree_head_is_not_the_keyed_head(self):
+        self.first_failing_gate()
+        self.flag.write_text("ok")
+        real = stepmarks.head
+
+        def moved(path):  # the identity is read from the real head; the step's own check sees the branch moved
+            return "f" * 40 if sys._getframe(1).f_code.co_name == "_marked_step" else real(path)
+
+        with mock.patch.object(stepmarks, "head", moved):
+            rc, out = self.handback()
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn(RESUMED, out)
+
+    def test_no_trial_tree_turns_the_build_resume_off(self):
+        with mock.patch.object(stepmarks, "trial_tree", return_value=""):
+            self.first_failing_gate()
+            self.flag.write_text("ok")
+            rc, out = self.handback()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("step build: ok", out)
+        self.assertNotIn("step build: " + RESUMED, out)
+        steps = [json.loads(p.read_text())["step"] for p in self.steps_dir().glob("*.json")]
+        self.assertNotIn("build", steps)
+        self.assertIn("test", steps)
 
     def test_a_staged_only_trial_does_resume_the_build(self):
         self.first_failing_gate()
