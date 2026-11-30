@@ -2,13 +2,15 @@
 """`pk remote`: run heavy steps on other machines over plain ssh, git and tar (0.6.0), opt-in by checks.yaml.
 
     pk remote status
-    pk remote doctor
-    pk remote gate <ID> [--lane L|auto] [--host VAR] [--size S|any] [--force-main] [--dry-run]
+    pk remote doctor [--host VAR]
+    pk remote gate <ID> [--lane L|auto] [--host VAR] [--size S|any] [--force-main] [--preflight | --no-preflight]
+                   [--dry-run]
                    [-- extra pk gate handback args]
     pk remote plants <ID> (--rows ID,... | --all-pending) [--chunk-seconds N [--per-row-seconds S]
                      [--chunk K/M | --plan]] [--rejudge] [--lane L|auto] [--host VAR] [--size S|any] [--force-main]
-                     [--dry-run]
-    pk remote run [--lane L|auto] [--host VAR] [--size S|any] [--get PATH]... [--force-main] [--dry-run] <owner>
+                     [--preflight | --no-preflight] [--dry-run]
+    pk remote run [--lane L|auto] [--host VAR] [--size S|any] [--get PATH]... [--force-main]
+                  [--preflight | --no-preflight] [--dry-run] <owner>
                   -- <command> ...
     pk remote log <ID> [--host VAR] [--lane L] [--file NAME] [--grep PATTERN | --tail N | --copy DEST]
 
@@ -122,7 +124,9 @@ import store
 from common import KitError, find_root, git
 
 KEYS = ("host_env", "hosts_env", "dir", "dir_env", "lanes", "sizes", "setup", "env", "wrap", "lane_wrap", "workers",
-        "keep_worktrees", "disk_warn_percent")
+        "keep_worktrees", "disk_warn_percent", "doctor")
+DOCTOR_KEYS = ("tools", "min_free_gb", "before_steps")
+TOOL_SECONDS = 60  # seconds a project tool probe of `pk remote doctor` may take on a lane (KF-83)
 DEFAULT_HOST_ENV = "PK_REMOTE_HOST"
 DEFAULT_SIZE = "default"  # the size of a lane given by its bare name (0.7.2)
 KINDS = ("gate", "plants", "run")  # the step kinds remote.sizes may name
@@ -186,6 +190,46 @@ def _lanes(value) -> tuple[list[str], dict[str, str], bool]:
     if len(set(names)) != len(names):
         raise KitError("checks.yaml: remote.lanes names a lane twice")
     return names, sizes, mapped
+
+
+def _doctor(value) -> dict | None:
+    """`remote.doctor` (0.8.0, KF-83), checked: {tools: [{argv, remedy}], min_free_gb: int, before_steps: bool}, only
+    the keys given; None when absent."""
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise KitError("checks.yaml: remote.doctor must be a mapping of " + ", ".join(DOCTOR_KEYS))
+    unknown = sorted(str(key) for key in value if key not in DOCTOR_KEYS)
+    if unknown:
+        raise KitError(f"checks.yaml: remote.doctor: unknown key {', '.join(unknown)} "
+                       f"(expected {', '.join(DOCTOR_KEYS)})")
+    out = {}
+    tools = value.get("tools")
+    if tools is not None:
+        if not isinstance(tools, list) or not all(isinstance(tool, dict) for tool in tools):
+            raise KitError("checks.yaml: remote.doctor.tools must be a list of mappings of argv and remedy")
+        out["tools"] = []
+        for number, tool in enumerate(tools, 1):
+            strays = sorted(str(key) for key in tool if key not in ("argv", "remedy"))
+            if strays:
+                raise KitError(f"checks.yaml: remote.doctor.tools[{number}]: unknown key {', '.join(strays)} "
+                               "(expected argv, remedy)")
+            remedy = tool.get("remedy")
+            if remedy is not None and not (isinstance(remedy, str) and remedy.strip() and "\n" not in remedy):
+                raise KitError(f"checks.yaml: remote.doctor.tools[{number}].remedy must be one line of text")
+            out["tools"].append({"argv": _argv(tool.get("argv"), f"remote.doctor.tools[{number}].argv"),
+                                 "remedy": remedy})
+    free = value.get("min_free_gb")
+    if free is not None:
+        if not (isinstance(free, int) and not isinstance(free, bool) and free >= 1):
+            raise KitError("checks.yaml: remote.doctor.min_free_gb must be a whole number of GiB, 1 or more")
+        out["min_free_gb"] = free
+    before = value.get("before_steps")
+    if before is not None:
+        if not isinstance(before, bool):
+            raise KitError("checks.yaml: remote.doctor.before_steps must be true or false")
+        out["before_steps"] = before
+    return out
 
 
 def parse(value) -> dict | None:
@@ -270,7 +314,7 @@ def parse(value) -> dict | None:
                             for lane, argv in lane_wrap.items()},
               "workers": workers}
     for key, item in (("hosts_env", hosts_env), ("lane_sizes", lane_sizes if mapped else None), ("sizes", sizes),
-                      ("keep_worktrees", keep), ("disk_warn_percent", warn)):
+                      ("keep_worktrees", keep), ("disk_warn_percent", warn), ("doctor", _doctor(value.get("doctor")))):
         if item is not None:
             parsed[key] = dict(item) if isinstance(item, dict) else list(item) if isinstance(item, list) else item
     return parsed
@@ -869,18 +913,23 @@ def _common(root: Path) -> Path:
     return Path(git(root, "rev-parse", "--path-format=absolute", "--git-common-dir"))
 
 
-def _unreachable(root: Path, settings: dict, lane: str, task_id: str, head: str, main: str) -> int:
-    """The lane did not answer (ssh exit 255): an `infra` outcome here, nothing copied back, exit 75 (KF-79)."""
+def _infra(root: Path, settings: dict, lane: str, task_id: str, head: str, main: str, reason: str, then: str) -> int:
+    """A remote-kind `infra` outcome written here and said, then exit 75 (KF-79, KF-83); `then` is the last line."""
     rec = outcome.record(task_id=task_id, kind="remote", result="fail", cls="infra", step="remote",
-                         reason=f"lane unreachable (ssh exit {SSH_FAILED})", head=head, main=main,
-                         where=f"{settings['host_var']}:{lane}")
+                         reason=reason, head=head, main=main, where=f"{settings['host_var']}:{lane}")
     try:
         outcome.write(_common(root), task_id, rec)
     except (KitError, OSError, ValueError) as exc:
         _say(f"gate outcome file: none ({gate._show(exc)})")
     _say(outcome.line(rec))
-    _say(f"exit {outcome.EXIT_RETRYABLE}; the lane did not answer, so nothing came back: run the gate again")
+    _say(f"exit {outcome.EXIT_RETRYABLE}; {then}")
     return outcome.EXIT_RETRYABLE
+
+
+def _unreachable(root: Path, settings: dict, lane: str, task_id: str, head: str, main: str) -> int:
+    """The lane did not answer (ssh exit 255): an `infra` outcome here, nothing copied back, exit 75 (KF-79)."""
+    return _infra(root, settings, lane, task_id, head, main, f"lane unreachable (ssh exit {SSH_FAILED})",
+                  "the lane did not answer, so nothing came back: run the gate again")
 
 
 def _lane_outcome(root: Path, settings: dict, lane: str, task_id: str, stamp: str) -> None:
@@ -1053,7 +1102,8 @@ def _target(settings: dict, kind: str, wanted: str, host_var: str | None, size: 
 
 
 def _step(root: Path, settings: dict, task_id: str, branch: str, kind: str, pk_args: list[str], wanted: str,
-          dry_run: bool, host_var: str | None = None, size: str | None = None, force_main: bool = False) -> int:
+          dry_run: bool, host_var: str | None = None, size: str | None = None, force_main: bool = False,
+          preflight: bool | None = None) -> int:
     """Push main and the task branch, run one pk step for the task on a lane under its lock, and copy back what the
     step wrote (for plants, then adopt it)."""
     wt = None if dry_run else _task_checks(root, task_id, branch, kind)
@@ -1070,15 +1120,17 @@ def _step(root: Path, settings: dict, task_id: str, branch: str, kind: str, pk_a
                "handback" if kind == "gate" else "plants", task_id, "--branch", branch, *pk_args]
     stamp = keptlogs.stamp()  # names this run's kept logs on the lane, so its digest is found (0.7.6, KF-77)
     resume = kind == "gate" and _resume_on(root, pk_args)
-    marks = None if (dry_run or not resume) else _marks_tar(root, task_id)
-    body = [*(_marks_lines(task_id) if marks else []), *_clean_lines(settings, name), *_mark_lines(settings, name),
-            *_prepare_task(task_id, branch), *_prune_lines(), *_prepare_lines(f".worktrees/{name}", head, kit),
-            *_setup_lines(settings, f".worktrees/{name}"), f"export {keptlogs.STAMP_ENV}={_q(stamp)}",
-            *([f"export {stepmarks.WHERE_ENV}={_q(settings['host_var'] + ':' + lane)}"] if resume else []),
-            "exec " + shlex.join(command)]
-    script = _lane_script(settings, lane, owner, main_sha, body, head[:12])
+
+    def lane_script(marks: bytes | None) -> str:
+        body = [*(_marks_lines(task_id) if marks else []), *_clean_lines(settings, name), *_mark_lines(settings, name),
+                *_prepare_task(task_id, branch), *_prune_lines(), *_prepare_lines(f".worktrees/{name}", head, kit),
+                *_setup_lines(settings, f".worktrees/{name}"), f"export {keptlogs.STAMP_ENV}={_q(stamp)}",
+                *([f"export {stepmarks.WHERE_ENV}={_q(settings['host_var'] + ':' + lane)}"] if resume else []),
+                "exec " + shlex.join(command)]
+        return _lane_script(settings, lane, owner, main_sha, body, head[:12])
+
     if dry_run:
-        _dry(settings, f"{kind} {task_id}", plan, refspecs, command, script, kit_note)
+        _dry(settings, f"{kind} {task_id}", plan, refspecs, command, lane_script(None), kit_note)
         if kind == "gate":
             print(f"remote: a failing step keeps its full output on the lane, at {settings['base']}/{lane}/.git/"
                   f"{keptlogs.DIR}/{task_id}/{stamp}-<step>.log (until {task_id} is merged, or "
@@ -1087,6 +1139,11 @@ def _step(root: Path, settings: dict, task_id: str, branch: str, kind: str, pk_a
         return 0
     if kit != PK_SCRIPT:
         _say(kit_note)
+    stopped = _preflight_stop(root, settings, lane, kind, task_id, head, main_sha, preflight)
+    if stopped is not None:
+        return stopped
+    marks = _marks_tar(root, task_id) if resume else None  # built after the preflight, before the push
+    script = lane_script(marks)
     _push(root, settings, refspecs)
     _say(f"{task_id} {kind} on {_label(settings)}:{lane} at {head[:12]}: {shlex.join(command)}")
     proc = _remote(settings, script, stdin=marks)
@@ -1221,6 +1278,14 @@ for l in $lanes; do
   if [ -n "$mirror" ] && [ "$(cd "$o" 2>/dev/null && pwd -P)" = "$mirror" ]; then echo "ok lane $l"
   else echo "problem lane $l: its origin is not the mirror $base/repo.git"; fi
 done
+if [ "${minfree:-0}" -gt 0 ]; then
+  kb=$(df -Pk "$base" 2>/dev/null | awk 'NR==2 {print $4}')
+  case "$kb" in ''|*[!0-9]*) echo "problem free space of $base is unknown (df failed)" ;;
+    *) gb=$((kb / 1048576))
+       if [ "$gb" -ge "$minfree" ]; then echo "ok free space $gb GiB"
+       else echo "problem only $gb GiB free under the base directory (remote.doctor.min_free_gb $minfree) — fix: free space on the host"; fi ;;
+  esac
+fi
 case "${DOCKER_HOST:-}" in
   unix:*) s="${DOCKER_HOST#unix:}"; s="/${s#"${s%%[!/]*}"}"  # the socket path, its leading slashes made one
           if [ -S "$s" ]; then echo "ok DOCKER_HOST"
@@ -1234,28 +1299,116 @@ echo pk-doctor-end
 """
 
 
-def _host_doctor(settings: dict) -> list[str]:
-    """The doctor lines of one host, from one ssh call; one problem line when the host does not answer."""
+# Run before `_DOCTOR` (0.8.0, KF-83): `pk_tool <shown> <argv0> <remedy> <argv...>` runs a project tool in each lane's checkout
+# under `timeout` when the host has it (else a background watcher), and says `ok` or `problem` for the lane.
+_TOOLS = r"""
+command -v timeout >/dev/null 2>&1 && have_timeout=1 || have_timeout=
+command -v setsid >/dev/null 2>&1 && have_setsid=1 || have_setsid=
+pk_tool() {
+  shown=$1; argv0=$2; remedy=$3; shift 3
+  for l in $lanes; do
+    [ -d "$base/$l" ] || continue
+    flag="${TMPDIR:-/tmp}/pk-tool-$$-$l"; rm -f "$flag"
+    if [ -n "$have_timeout" ]; then
+      (cd "$base/$l" && timeout -k 5 "$secs" "$@") >/dev/null 2>&1 </dev/null; c=$?
+    else
+      # the tool leads its own process group, so the whole of it can be killed: setsid, else job control
+      if [ -n "$have_setsid" ]; then
+        (cd "$base/$l" && exec setsid "$@") >/dev/null 2>&1 </dev/null & p=$!
+      else
+        set -m 2>/dev/null
+        (cd "$base/$l" && exec "$@") >/dev/null 2>&1 </dev/null & p=$!
+      fi
+      (sleep "$secs"; : >"$flag"; kill -s TERM -- "-$p" 2>/dev/null || kill -s TERM "$p"
+       sleep 5; kill -s KILL -- "-$p" 2>/dev/null || kill -s KILL "$p") >/dev/null 2>&1 & w=$!
+      set +m 2>/dev/null
+      wait "$p" 2>/dev/null; c=$?
+      kill -s KILL -- "-$w" 2>/dev/null || kill -s KILL "$w" 2>/dev/null; wait "$w" 2>/dev/null
+      [ -e "$flag" ] && c=124
+    fi
+    [ -n "$have_timeout" ] && [ "$c" = 137 ] && c=124
+    rm -f "$flag"
+    fix=; [ -n "$remedy" ] && fix=" — fix: $remedy"
+    if [ "$c" = 0 ]; then printf '%s\n' "ok lane $l tool $argv0"
+    elif [ "$c" = 124 ]; then printf '%s\n' "problem lane $l: $shown timed out$fix"
+    else printf '%s\n' "problem lane $l: $shown exited $c$fix"; fi
+  done
+}
+"""
+
+
+def _doctor_raw(settings: dict, lanes: list[str]) -> list[str] | None:
+    """The `ok` and `problem` lines of one host's checks for `lanes` from one ssh call, each as `ok <what>` or
+    `problem <what>`; None when the host does not answer."""
+    doc = settings.get("doctor") or {}
+    tools = [f"pk_tool {_q(shlex.join(tool['argv']))} {_q(tool['argv'][0])} {_q(tool.get('remedy') or '')} "
+             f"{shlex.join(tool['argv'])}"
+             for tool in doc.get("tools") or []]
     script = "\n".join([*_exports(settings), f"base={_q(settings['base'])}",
                         'case "$base" in /*) ;; *) base="$(pwd)/$base" ;; esac',
-                        "lanes=" + _q(" ".join(settings["lanes"])), _DOCTOR])
+                        "lanes=" + _q(" ".join(lanes)), f"secs={int(TOOL_SECONDS)}",
+                        f"minfree={int(doc.get('min_free_gb') or 0)}", _TOOLS, *tools, _DOCTOR])
     proc = _remote(settings, script, capture=True)
     raw = proc.stdout.decode("utf-8", "replace").splitlines()
     if "pk-doctor-end" not in raw:
+        return None
+    return [gate._show(_scrub(settings, line)) for line in raw if line.partition(" ")[0] in ("ok", "problem")]
+
+
+def _host_doctor(settings: dict) -> list[str]:
+    """The doctor lines of one host, from one ssh call; one problem line when the host does not answer."""
+    raw = _doctor_raw(settings, settings["lanes"])
+    if raw is None:
         return [f"host {settings['host_var']}: problem: unreachable"]
-    out = []
-    for line in raw:
-        word, _, rest = line.partition(" ")
-        if word in ("ok", "problem"):
-            out.append(f"host {settings['host_var']}: {word if word == 'ok' else 'problem:'} {rest}")
-    return [gate._show(_scrub(settings, line)) for line in out]
+    return [f"host {settings['host_var']}: " + ("ok " if line.startswith("ok ") else "problem: ") + line.partition(" ")[2]
+            for line in raw]
+
+
+def preflight(settings: dict, lane: str) -> list[str]:
+    """The problems of one host for one lane (python3, git, tar, the mirror, the lane's checkout, free space and the
+    project's tools); an empty list means ready (KF-83)."""
+    raw = _doctor_raw(settings, [lane])
+    if raw is None:
+        return ["host unreachable"]
+    return [line.partition(" ")[2] for line in raw if line.startswith("problem ")]
+
+
+def _preflight_stop(root: Path, settings: dict, lane: str, kind: str, ident: str, head: str, main: str,
+                    flag: bool | None) -> int | None:
+    """Exit 75 when the preflight (on with `remote.doctor.before_steps`, or `--preflight`; off with `--no-preflight`)
+    finds a problem, before anything is pushed: a gate writes an `infra` outcome; None when ready or not asked."""
+    if not (flag if flag is not None else bool((settings.get("doctor") or {}).get("before_steps"))):
+        return None
+    problems = preflight(settings, lane)
+    if not problems:
+        return None
+    for problem in problems:
+        _say(f"preflight {_label(settings)}:{lane}: {problem}")
+    reason = f"preflight: {problems[0]}"
+    then = "the lane is not ready, so nothing was pushed: fix it (pk remote doctor), then run the step again"
+    if kind == "gate":
+        return _infra(root, settings, lane, ident, head, main, reason, then)
+    _say(f"exit {outcome.EXIT_RETRYABLE}; {then}")
+    return outcome.EXIT_RETRYABLE
+
+
+def _flag(on: bool, off: bool) -> bool | None:
+    if on and off:
+        raise KitError("pass --preflight or --no-preflight, not both")
+    return True if on else False if off else None
 
 
 def cmd_doctor(args) -> int:
     root = find_root()
     settings = _settings(root, quiet=True)
+    if args.host is not None and args.host not in settings["host_vars"]:
+        raise KitError(f"no host variable {gate._show(args.host)} in remote."
+                       + ("host_env" if settings["hosts_env"] is None else "hosts_env")
+                       + f" ({', '.join(settings['host_vars'])})")
     bad = False
     for var in settings["host_vars"]:
+        if args.host is not None and var != args.host:
+            continue
         host = next((item for item in settings["hosts"] if item["var"] == var), None)
         lines = [f"host {var}: not set (skipped)"] if host is None else _host_doctor(_on(settings, host))
         for line in lines:
@@ -1269,12 +1422,14 @@ def cmd_gate(args) -> int:
     root = find_root()
     settings = _settings(root)
     found, extra = _take(list(args.rest), {"--lane": True, "--host": True, "--size": True, "--dry-run": False,
-                                           "--force-main": False})
+                                           "--force-main": False, "--preflight": False, "--no-preflight": False})
     task_id = args.task_id
     gate._task_branch(task_id, f"task/{task_id}")
     return _step(root, settings, task_id, f"task/{task_id}", "gate", extra, found.get("--lane", args.lane),
                  bool(found.get("--dry-run") or args.dry_run), found.get("--host", args.host),
-                 found.get("--size", args.size), bool(found.get("--force-main") or args.force_main))
+                 found.get("--size", args.size), bool(found.get("--force-main") or args.force_main),
+                 _flag(bool(found.get("--preflight") or args.preflight),
+                       bool(found.get("--no-preflight") or args.no_preflight)))
 
 
 def cmd_plants(args) -> int:
@@ -1310,7 +1465,7 @@ def cmd_plants(args) -> int:
     if args.rejudge:
         pk_args.append("--rejudge")
     return _step(root, settings, task_id, branch, "plants", pk_args, args.lane, args.dry_run, args.host, args.size,
-                 args.force_main)
+                 args.force_main, _flag(args.preflight, args.no_preflight))
 
 
 def _run_name(wt: Path) -> str:
@@ -1375,6 +1530,7 @@ def cmd_run(args) -> int:
     here = Path.cwd()
     wt = Path(git(here, "rev-parse", "--show-toplevel")).resolve()
     sub = git(here, "rev-parse", "--show-prefix").strip().rstrip("/")
+    args.preflight = _flag(args.preflight, args.no_preflight)
     gets = _gets(args.get or [])
     problem = _local_paths_problem([*command, *gets], wt)
     if problem:
@@ -1418,6 +1574,9 @@ def cmd_run(args) -> int:
     data = _tar(wt, shipped)
     if kit != PK_SCRIPT:
         _say(kit_note)
+    stopped = _preflight_stop(wt, settings, lane, "run", owner, head, main_sha, args.preflight)
+    if stopped is not None:
+        return stopped
     _push(wt, settings, refspecs)
     _say(f"{owner} on {_label(settings)}:{lane} at {head[:12]}: {shlex.join(command)}")
     proc = _remote(settings, script, stdin=data)
@@ -1539,8 +1698,10 @@ def cmd_log(args) -> int:
 def configure(parser) -> None:
     actions = parser.add_subparsers(dest="action", metavar="action", required=True, parser_class=type(parser))
     actions.add_parser("status", help="each host's disk use and each lane's size, checkout, lock and last log lines")
-    actions.add_parser("doctor", help="check each host's lane set-up: python3, git, tar, the mirror, each lane's "
-                                      "origin, and the DOCKER_HOST and SSL_CERT_FILE its environment names")
+    doctor = actions.add_parser("doctor", help="check each host's lane set-up: python3, git, tar, the mirror, each "
+                                               "lane's origin, remote.doctor's tools and free space, and the "
+                                               "DOCKER_HOST and SSL_CERT_FILE its environment names")
+    doctor.add_argument("--host", metavar="VAR", help="only the host whose ssh destination this variable holds")
     lane_help = ("a lane of remote.lanes (on any host, unless --host), or auto (default): the first free one of the "
                  "wanted size, in host order then lane order, waiting while all are busy")
     host_help = "only the host whose ssh destination this variable of remote.hosts_env (or host_env) holds"
@@ -1549,11 +1710,16 @@ def configure(parser) -> None:
     force_help = ("replace the mirror's main even when it is not an ancestor of this main (by default such a push is "
                   "refused: it would rewind the mirror)")
 
+    pre_help = ("check the lane (as pk remote doctor does) before pushing anything, and exit 75 on a problem; on by "
+                "default with remote.doctor.before_steps")
+
     def where(parser) -> None:
         parser.add_argument("--lane", default="auto", help=lane_help)
         parser.add_argument("--host", metavar="VAR", help=host_help)
         parser.add_argument("--size", metavar="SIZE", help=size_help)
         parser.add_argument("--force-main", action="store_true", help=force_help)
+        parser.add_argument("--preflight", action="store_true", help=pre_help)
+        parser.add_argument("--no-preflight", action="store_true", help="skip the preflight, whatever remote.doctor says")
 
     step = actions.add_parser("gate", help="pk gate handback for the task on a lane; copies its evidence back")
     where(step)
