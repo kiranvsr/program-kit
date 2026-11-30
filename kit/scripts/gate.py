@@ -1018,6 +1018,16 @@ def _norm_guard(entry: str) -> str:
     return entry
 
 
+def guard_entry(path: str, entries) -> str | None:
+    """The first entry of `entries` that guards `path`: an exact path, or a directory (an entry ending in `/`)."""
+    return next((e for e in entries if path == e or (e.endswith("/") and path.startswith(e))), None)
+
+
+def guarded_edit_lines(spec: str) -> set[str]:
+    """The paths a SPEC's `Guarded edit: <path>` lines name, `./` dropped."""
+    return {_norm_guard(m.group(1)) for m in map(_GUARDED.match, spec.splitlines()) if m}
+
+
 def _guarded_changes(root: Path, task_id: str, branch: str, main: str, guarded: list[str]) -> list[str]:
     """Guarded paths the branch changed against its merge-base with main and the SPEC does not allow.
 
@@ -1034,7 +1044,7 @@ def _guarded_changes(root: Path, task_id: str, branch: str, main: str, guarded: 
                                  f"{base}..refs/heads/{branch}"))
 
     def guard(path: str) -> str | None:
-        return next((e for e in entries if path == e or (e.endswith("/") and path.startswith(e))), None)
+        return guard_entry(path, entries)
 
     def always(path: str) -> bool:
         return any(path == e or (e.endswith("/") and path.startswith(e)) for e in ALWAYS_GUARDED)
@@ -1046,7 +1056,7 @@ def _guarded_changes(root: Path, task_id: str, branch: str, main: str, guarded: 
         spec = drop_bom(_git_bytes(root, "show", f"{main}:program/tasks/{task_id}/SPEC.md").decode("utf-8", "replace"))
     except KitError:
         spec = ""
-    allowed = {_norm_guard(m.group(1)) for m in map(_GUARDED.match, spec.splitlines()) if m}
+    allowed = guarded_edit_lines(spec)
     return [path for path, entry in touched
             if always(path) or (path not in allowed and entry not in allowed)]
 
