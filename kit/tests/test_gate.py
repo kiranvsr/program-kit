@@ -782,7 +782,7 @@ class HandbackTests(HandbackBase):
         with mock.patch.object(gate, "find_root", return_value=self.wt), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             rc = pk.main(["gate", "handback", TASK, "--branch", BRANCH])
-        self.assertEqual((rc, out.getvalue()), (1, ""))
+        self.assertEqual((rc, without_outcome(out.getvalue())), (1, ""))
         self.assertEqual(err.getvalue().count("\n"), 1, err.getvalue())
         self.assertTrue(err.getvalue().startswith("error: "), err.getvalue())
         self.assertIn("from the main checkout", err.getvalue())

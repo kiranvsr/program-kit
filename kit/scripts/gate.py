@@ -1659,7 +1659,11 @@ def _concluded(root: Path, task_id: str | None, kind: str, branch, run) -> int:
     """
     global _FAILURE, _PATTERNS, _REFUSED_AT, _PASSED
     _FAILURE, _PATTERNS, _REFUSED_AT, _PASSED = None, [], "gate", None
-    code = run()
+    refusal = None
+    try:
+        code = run()
+    except KitError as exc:  # a refusal that raises (trial merge, rules unreadable): record it, then raise as before
+        code, refusal = 1, exc
     try:
         head = _branch_head(root, branch)
     except KitError:
@@ -1673,18 +1677,20 @@ def _concluded(root: Path, task_id: str | None, kind: str, branch, run) -> int:
                              head=head, main=main, where="local")
     else:
         failure = _FAILURE
+        reason = failure["reason"] if failure else _show(refusal) if refusal else "the gate refused the run"
         rec = outcome.record(task_id=task_id or "", kind=kind, result="fail",
                              cls=failure["cls"] if failure else "refused", step=failure["step"] if failure
-                             else _REFUSED_AT, reason=failure["reason"] if failure else "the gate refused the run",
-                             head=head, main=main, where="local")
+                             else _REFUSED_AT, reason=reason, head=head, main=main, where="local")
     try:
         common = Path(git(root, "rev-parse", "--path-format=absolute", "--git-common-dir"))
         if task_id:
             rec = outcome.demote_repeat(common, task_id, rec)
             outcome.write(common, task_id, rec)
-    except (KitError, OSError, ValueError):
-        pass  # no outcome file; the line and the exit code stand
+    except (KitError, OSError, ValueError) as exc:  # the line and the exit code stand; say the file is missing
+        _out(f"gate outcome file: none ({_show(exc)})")
     _out(outcome.line(rec))
+    if refusal is not None:
+        raise refusal
     if code == 0 and _PASSED is not None:
         _print_ok(*_PASSED)
     return outcome.exit_code(rec)
@@ -1727,7 +1733,9 @@ def _handback(root: Path, task_id: str, branch: str, worktree, no_reuse: bool) -
     _accepted_late_work(wt, task_id)
     e2e = e2e_reasons(root, branch, checks, merge=False) if meta["tier"] != "light" else []
     with heavy(root, checks, f"gate-handback-{task_id}"), keeping(root, task_id):
+        _REFUSED_AT = "trial_merge"
         trial = trial_merge(root, branch)
+        _REFUSED_AT = "gate"
         code = _limited(root, checks, lambda: _with_trial(
             root, trial, lambda: (0 if prepare_tree_step(root, checks, trial, "handback", sha) else 1)
             # 0.7.7 (KF-78): and the task worktree, where test, scan, extra_gate, e2e, plan and evidence run
@@ -1877,7 +1885,9 @@ def _merge_check(root: Path, branch: str, inspected: str | None, suite: bool) ->
 
     with heavy(root, checks, f"gate-merge-check-{task_id}") if suite else contextlib.nullcontext(), \
             keeping(root, task_id):
+        _REFUSED_AT = "trial_merge"
         trial = trial_merge(root, branch)
+        _REFUSED_AT = "gate"
         code = _limited(root, checks, lambda: _with_trial(root, trial, steps)) if suite else _with_trial(
             root, trial, steps)
     if code:

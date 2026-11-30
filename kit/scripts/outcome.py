@@ -16,6 +16,7 @@ failure that repeats at the same head, main and step is `test` the second time, 
 from __future__ import annotations
 
 import json
+import os
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -98,11 +99,21 @@ def write(common: Path, task_id: str, rec: dict) -> Path:
     where = keptlogs.folder(common, task_id)
     where.mkdir(parents=True, exist_ok=True)
     base, n = f"{keptlogs.stamp()}-outcome", 1
-    path = where / f"{base}.json"
-    while path.exists():
-        n += 1
-        path = where / f"{base}-{n}.json"
-    path.write_text(json.dumps(rec, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    while True:  # reserve the final name exclusively, so two writers in one second never share a file
+        path = where / (f"{base}.json" if n == 1 else f"{base}-{n}.json")
+        try:
+            os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644))
+            break
+        except FileExistsError:
+            n += 1
+    tmp = path.with_name(f".{path.name}.tmp")
+    try:
+        tmp.write_text(json.dumps(rec, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+    except BaseException:
+        for left in (tmp, path):
+            left.unlink(missing_ok=True)
+        raise
     return path
 
 

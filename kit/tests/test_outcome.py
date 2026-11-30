@@ -6,6 +6,7 @@ import re
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import gate
 import keptlogs
@@ -94,6 +95,21 @@ class Store(unittest.TestCase):
 
     def test_nothing_gives_none(self):
         self.assertIsNone(outcome.latest(self.common, TASK))
+
+    def test_two_writes_in_one_second_keep_both_and_leave_no_temp_file(self):
+        with mock.patch.dict("os.environ", {keptlogs.STAMP_ENV: "20261130T101010Z"}):
+            first = outcome.write(self.common, TASK, rec(cls="infra"))
+            second = outcome.write(self.common, TASK, rec(cls="test"))
+        self.assertNotEqual(first, second)
+        self.assertEqual(json.loads(first.read_text())["class"], "infra")
+        self.assertEqual(json.loads(second.read_text())["class"], "test")
+        self.assertEqual(sorted(p.name for p in first.parent.iterdir()),
+                         ["20261130T101010Z-outcome-2.json", "20261130T101010Z-outcome.json"])
+
+    def test_a_failed_write_leaves_neither_a_temp_file_nor_a_half_file(self):
+        with mock.patch("outcome.os.replace", side_effect=OSError("boom")), self.assertRaises(OSError):
+            outcome.write(self.common, TASK, rec())
+        self.assertEqual(list(keptlogs.folder(self.common, TASK).iterdir()), [])
 
     def test_corrupt_outcome_file_is_skipped(self):
         good = rec()
@@ -199,6 +215,34 @@ class HandbackOutcome(HandbackBase):
         rc, out = self.merge_check()
         self.assertEqual(rc, 75, out)
         self.assertEqual(self.latest("outcome")["kind"], "merge")
+
+    def test_a_trial_merge_conflict_raises_and_is_recorded_as_refused(self):
+        put(self.wt, "notes.txt", "branch\n")
+        commit(self.wt, "branch edit")
+        put(self.root, "notes.txt", "main\n")
+        commit(self.root, "main edit")
+        with self.assertRaisesRegex(KitError, "conflict"):
+            self.handback()
+        got = self.latest("outcome")
+        self.assertEqual((got["result"], got["class"], got["step"]), ("fail", "refused", "trial_merge"))
+        self.assertIn("conflict", got["reason"])
+
+    def test_a_trial_merge_conflict_prints_the_refused_line_before_raising(self):
+        put(self.wt, "notes.txt", "branch\n")
+        commit(self.wt, "branch edit")
+        put(self.root, "notes.txt", "main\n")
+        commit(self.root, "main edit")
+        out = []
+        with mock.patch.object(gate, "_out", side_effect=out.append), self.assertRaises(KitError):
+            gate.handback(self.root, TASK, BRANCH)
+        self.assertRegex(out[-1], r"\Agate outcome: fail, refused \(.*conflict.*\) at trial_merge\Z")
+
+    def test_an_unwritable_outcome_is_said_before_the_outcome_line(self):
+        with mock.patch.object(outcome, "write", side_effect=OSError("read-only folder")):
+            rc, out = self.handback()
+        self.assertEqual(rc, 0, out)
+        lines = out.splitlines()
+        self.assertEqual(lines[-3:-1], ["gate outcome file: none (read-only folder)", "gate outcome: pass"])
 
     def test_the_outcome_file_is_json_beside_the_kept_logs(self):
         self.handback()
