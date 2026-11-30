@@ -105,6 +105,7 @@ import json
 import os
 import re
 import shlex
+import signal
 import subprocess
 import sys
 import tarfile
@@ -124,8 +125,11 @@ import store
 from common import KitError, find_root, git
 
 KEYS = ("host_env", "hosts_env", "dir", "dir_env", "lanes", "sizes", "setup", "env", "wrap", "lane_wrap", "workers",
-        "keep_worktrees", "disk_warn_percent", "doctor")
+        "keep_worktrees", "disk_warn_percent", "doctor", "before_push")
 DOCTOR_KEYS = ("tools", "min_free_gb", "before_steps")
+BEFORE_PUSH_SECONDS = 600  # seconds one `remote.before_push` check may take before the gate stops (KF-86)
+SHOWN_LINES = 20  # output lines of a failed check shown
+SHOWN_WIDTH = 300  # characters of one such line shown
 TOOL_SECONDS = 60  # seconds a project tool probe of `pk remote doctor` may take on a lane (KF-83)
 DEFAULT_HOST_ENV = "PK_REMOTE_HOST"
 DEFAULT_SIZE = "default"  # the size of a lane given by its bare name (0.7.2)
@@ -288,6 +292,9 @@ def parse(value) -> dict | None:
     warn = value.get("disk_warn_percent")
     if warn is not None and not (isinstance(warn, int) and not isinstance(warn, bool) and 1 <= warn <= 99):
         raise KitError("checks.yaml: remote.disk_warn_percent must be a whole number from 1 to 99")
+    before_push = value.get("before_push")
+    if before_push is not None and not isinstance(before_push, list):
+        raise KitError("checks.yaml: remote.before_push must be a list of argv lists")
     setup = value.get("setup") or []
     if not isinstance(setup, list):
         raise KitError("checks.yaml: remote.setup must be a list of argv lists")
@@ -314,7 +321,9 @@ def parse(value) -> dict | None:
                             for lane, argv in lane_wrap.items()},
               "workers": workers}
     for key, item in (("hosts_env", hosts_env), ("lane_sizes", lane_sizes if mapped else None), ("sizes", sizes),
-                      ("keep_worktrees", keep), ("disk_warn_percent", warn), ("doctor", _doctor(value.get("doctor")))):
+                      ("keep_worktrees", keep), ("disk_warn_percent", warn), ("doctor", _doctor(value.get("doctor"))),
+                      ("before_push", None if before_push is None else [
+                          _argv(item, "remote.before_push: each check") for item in before_push])):
         if item is not None:
             parsed[key] = dict(item) if isinstance(item, dict) else list(item) if isinstance(item, list) else item
     return parsed
@@ -928,17 +937,19 @@ def _common(root: Path) -> Path:
     return Path(git(root, "rev-parse", "--path-format=absolute", "--git-common-dir"))
 
 
-def _infra(root: Path, settings: dict, lane: str, task_id: str, head: str, main: str, reason: str, then: str) -> int:
-    """A remote-kind `infra` outcome written here and said, then exit 75 (KF-79, KF-83); `then` is the last line."""
-    rec = outcome.record(task_id=task_id, kind="remote", result="fail", cls="infra", step="remote",
+def _infra(root: Path, settings: dict, lane: str, task_id: str, head: str, main: str, reason: str, then: str,
+           cls: str = "infra", step: str = "remote", code: int = outcome.EXIT_RETRYABLE) -> int:
+    """A remote-kind outcome (default `infra`) written here and said, then exit 75 (`code`; KF-79, KF-83, KF-86);
+    `then` is the last line."""
+    rec = outcome.record(task_id=task_id, kind="remote", result="fail", cls=cls, step=step,
                          reason=reason, head=head, main=main, where=f"{settings['host_var']}:{lane}")
     try:
         outcome.write(_common(root), task_id, rec)
     except (KitError, OSError, ValueError) as exc:
         _say(f"gate outcome file: none ({gate._show(exc)})")
     _say(outcome.line(rec))
-    _say(f"exit {outcome.EXIT_RETRYABLE}; {then}")
-    return outcome.EXIT_RETRYABLE
+    _say(f"exit {code}; {then}")
+    return code
 
 
 def _unreachable(root: Path, settings: dict, lane: str, task_id: str, head: str, main: str) -> int:
@@ -1119,7 +1130,7 @@ def _target(settings: dict, kind: str, wanted: str, host_var: str | None, size: 
 
 def _step(root: Path, settings: dict, task_id: str, branch: str, kind: str, pk_args: list[str], wanted: str,
           dry_run: bool, host_var: str | None = None, size: str | None = None, force_main: bool = False,
-          preflight: bool | None = None) -> int:
+          preflight: bool | None = None, no_before_push: bool = False) -> int:
     """Push main and the task branch, run one pk step for the task on a lane under its lock, and copy back what the
     step wrote (for plants, then adopt it)."""
     wt = None if dry_run else _task_checks(root, task_id, branch, kind)
@@ -1158,6 +1169,10 @@ def _step(root: Path, settings: dict, task_id: str, branch: str, kind: str, pk_a
     stopped = _preflight_stop(root, settings, lane, kind, task_id, head, main_sha, preflight)
     if stopped is not None:
         return stopped
+    if kind == "gate":
+        stopped = _before_push_stop(root, settings, lane, task_id, head, main_sha, wt, no_before_push)
+        if stopped is not None:
+            return stopped
     marks = _marks_tar(root, task_id) if resume else None  # built after the preflight, before the push
     script = lane_script(marks)
     _push(root, settings, refspecs)
@@ -1408,6 +1423,57 @@ def _preflight_stop(root: Path, settings: dict, lane: str, kind: str, ident: str
     return outcome.EXIT_RETRYABLE
 
 
+def _check_run(argv: list[str], wt: Path, env: dict) -> tuple[int | None, str]:
+    """(exit code, output) of one check run without a shell, in `wt`, its own process group killed on a timeout
+    (None, whatever it printed)."""
+    proc = subprocess.Popen(argv, cwd=str(wt), env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, start_new_session=True)
+    try:
+        out, _ = proc.communicate(timeout=BEFORE_PUSH_SECONDS)
+        return proc.returncode, out.decode("utf-8", "replace")
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            proc.kill()
+        out, _ = proc.communicate()
+        return None, out.decode("utf-8", "replace")
+    except BaseException:
+        proc.kill()
+        proc.wait()
+        raise
+
+
+def _before_push_stop(root: Path, settings: dict, lane: str, task_id: str, head: str, main: str, wt: Path,
+                      skip: bool) -> int | None:
+    """Run `remote.before_push` (KF-86), each argv in the task worktree with PK_BASE (main's sha) and PK_HEAD (the
+    branch tip being gated). None when all pass or none is set; a failure is a `test` outcome, exit 1, a timeout an
+    `infra` outcome, exit 75, both before anything is pushed."""
+    checks = settings.get("before_push") or []
+    if not checks:
+        return None
+    if skip:
+        _say("before push: skipped (--no-before-push)")
+        return None
+    env = {**os.environ, "PK_BASE": main, "PK_HEAD": head}
+    for argv in checks:
+        shown = _scrub(settings, gate._show(shlex.join(argv)))
+        code, text = _check_run(argv, wt, env)
+        if code == 0:
+            continue
+        if code is None:
+            return _infra(root, settings, lane, task_id, head, main, f"before push: {argv[0]} timed out",
+                          "a check timed out, so nothing was pushed: run the gate again", step="before_push")
+        _say(f"before push: {shown} exited {code}")
+        for line in text.splitlines()[-SHOWN_LINES:]:
+            _say(_scrub(settings, gate._show(line[:SHOWN_WIDTH])))
+        return _infra(root, settings, lane, task_id, head, main, f"{argv[0]} exited {code}",
+                      "a check failed, so nothing was pushed: fix it, then run the gate again", cls="test",
+                      step="before_push", code=1)
+    _say(f"before push: ok ({len(checks)} check(s))")
+    return None
+
+
 def _flag(on: bool, off: bool) -> bool | None:
     if on and off:
         raise KitError("pass --preflight or --no-preflight, not both")
@@ -1438,14 +1504,16 @@ def cmd_gate(args) -> int:
     root = find_root()
     settings = _settings(root)
     found, extra = _take(list(args.rest), {"--lane": True, "--host": True, "--size": True, "--dry-run": False,
-                                           "--force-main": False, "--preflight": False, "--no-preflight": False})
+                                           "--force-main": False, "--preflight": False, "--no-preflight": False,
+                                           "--no-before-push": False})
     task_id = args.task_id
     gate._task_branch(task_id, f"task/{task_id}")
     return _step(root, settings, task_id, f"task/{task_id}", "gate", extra, found.get("--lane", args.lane),
                  bool(found.get("--dry-run") or args.dry_run), found.get("--host", args.host),
                  found.get("--size", args.size), bool(found.get("--force-main") or args.force_main),
                  _flag(bool(found.get("--preflight") or args.preflight),
-                       bool(found.get("--no-preflight") or args.no_preflight)))
+                       bool(found.get("--no-preflight") or args.no_preflight)),
+                 bool(found.get("--no-before-push") or args.no_before_push))
 
 
 def cmd_plants(args) -> int:
@@ -1740,6 +1808,8 @@ def configure(parser) -> None:
     step = actions.add_parser("gate", help="pk gate handback for the task on a lane; copies its evidence back")
     where(step)
     step.add_argument("--dry-run", action="store_true", help=dry_help)
+    step.add_argument("--no-before-push", action="store_true",
+                      help="skip the checks of remote.before_push (they run locally before the push)")
     step.add_argument("task_id", metavar="ID", help="a register task or an ad-hoc AH-<nnnn>, with its worktree")
     step.add_argument("rest", nargs=argparse.REMAINDER, metavar="-- args", help="passed to pk gate handback")
     chunk = actions.add_parser("plants", help="pk gate plants for the task on a lane; copies the new plants records "

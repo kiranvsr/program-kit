@@ -1370,5 +1370,112 @@ class MarksBack(unittest.TestCase):
         self.assertIsNone(remote._marks_tar(self.root, "NOPE-1"))
 
 
+class BeforePush(TwoHosts):
+    """KF-86: local checks in the task worktree before a lane gate pushes anything."""
+
+    def mirror_refs(self):
+        return sh(self.homes / "alpha-host" / "lanes" / "repo.git", "git", "for-each-ref")
+
+    def gate(self, *extra):
+        return self.pk("gate", TASK, "--host", "PK_A", "--lane", "big", *extra)
+
+    def test_before_push_ok_prints_count_and_gate_runs(self):
+        self.write_section(before_push=[["true"]])
+        before = self.mirror_refs()
+        result = self.gate()
+        self.assertIn("before push: ok (1 check(s))", result.stderr)
+        self.assertNotEqual(self.mirror_refs(), before)  # the gate went on and pushed
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)  # the lane refused the stub task
+
+    def test_before_push_failure_exits_1_pushes_nothing_and_records_test_outcome(self):
+        import outcome
+        self.write_section(before_push=[["sh", "-c", "echo boom; exit 3"]])
+        (self.wt / "more.txt").write_text("a newer head\n")
+        commit(self.wt, "newer")
+        before = self.mirror_refs()
+        result = self.gate()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("before push: sh -c 'echo boom; exit 3' exited 3", result.stderr)
+        self.assertIn("boom", result.stderr)
+        self.assertEqual(self.mirror_refs(), before)
+        self.assertEqual(self.ssh_calls(), [])
+        got = outcome.latest(self.root / ".git", TASK)
+        self.assertEqual((got["class"], got["step"], got["reason"]), ("test", "before_push", "sh exited 3"))
+        self.assertIn("gate outcome: fail, test", result.stderr)
+
+    def test_before_push_sees_base_and_head(self):
+        seen = self.base / "seen.txt"
+        self.write_section(before_push=[["sh", "-c", f'echo "$PK_BASE $PK_HEAD $(pwd -P)" > {seen}']])
+        main, head = sh(self.root, "git", "rev-parse", "main").strip(), sh(self.root, "git", "rev-parse", BRANCH).strip()
+        self.gate()
+        self.assertEqual(seen.read_text().split(), [main, head, str(self.wt)])
+        self.assertNotEqual(main, head)
+
+    def test_no_before_push_flag_skips_them(self):
+        self.write_section(before_push=[["false"]])
+        result = self.gate("--no-before-push")
+        self.assertEqual(result.stderr.count("before push:"), 1, result.stderr)
+        self.assertIn("before push: skipped (--no-before-push)", result.stderr)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertNotEqual(self.ssh_calls(), [])  # the gate ran on the lane
+        for other in (("plants", TASK, "--no-before-push"), ("run", "--no-before-push", "o", "--", "true")):
+            refused = self.pk(*other)  # not a flag of plants or run
+            self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+            self.assertIn("unrecognized arguments: --no-before-push", refused.stderr)
+
+    def test_absent_key_changes_nothing(self):
+        import re
+        stamp = lambda text: re.sub(r"[0-9]{8}T[0-9]{6}Z|[0-9]{2}:[0-9]{2}:[0-9]{2}", "STAMP", text)
+        plain = self.gate()
+        flagged = self.gate("--no-before-push")  # nothing configured, so nothing to skip and nothing said
+        self.assertNotIn("before push", plain.stdout + plain.stderr)
+        self.assertEqual((stamp(plain.stdout), stamp(plain.stderr)), (stamp(flagged.stdout), stamp(flagged.stderr)))
+        self.assertEqual(plain.returncode, flagged.returncode)
+
+    def test_parse_refuses_non_list_argv(self):
+        good = {"dir": "lanes", "lanes": ["l"]}
+        for bad in ("make lint", ["make lint"], [[]], [["a", 1]], [{"argv": ["a"]}]):
+            with self.assertRaises(KitError, msg=bad) as ctx:
+                remote.parse({**good, "before_push": bad})
+            self.assertIn("remote.before_push", str(ctx.exception))
+        self.assertEqual(remote.parse({**good, "before_push": [["a", "b"], ["c"]]})["before_push"],
+                         [["a", "b"], ["c"]])
+        self.assertNotIn("before_push", remote.parse(good))
+
+    def test_only_the_last_20_lines_are_shown_scrubbed_and_no_shell_is_used(self):
+        marker = self.base / "shell-ran"
+        script = "i=0; while [ $i -lt 50 ]; do echo line$i alpha-host; i=$((i+1)); done; exit 2"
+        self.write_section(before_push=[["sh", "-c", script], ["echo", f"$(touch {marker})"]])
+        result = self.gate()
+        self.assertEqual(len([l for l in result.stderr.splitlines() if l.startswith("remote: line")]), 20, result.stderr)
+        self.assertIn("line49 <PK_A>", result.stderr)
+        self.assertNotIn("line29 ", result.stderr)
+        self.assertNotIn("alpha-host", result.stderr)
+        self.assertFalse(marker.exists())
+
+    def test_argv_is_not_passed_through_a_shell(self):
+        marker = self.base / "shell-ran"
+        self.write_section(before_push=[["echo", f"$(touch {marker}); touch {marker}"]])
+        self.assertIn("before push: ok", self.gate().stderr)
+        self.assertFalse(marker.exists())
+
+    def test_a_timeout_is_infra_exit_75_and_pushes_nothing(self):
+        import outcome
+        self.write_section(before_push=[["sleep", "30"]])
+        with mock.patch.dict(os.environ, self.env):
+            settings = remote._settings(self.root, quiet=True)
+        host = remote._on(settings, settings["hosts"][0])
+        before = self.mirror_refs()
+        head = sh(self.root, "git", "rev-parse", BRANCH).strip()
+        started = time.monotonic()
+        with mock.patch.object(remote, "BEFORE_PUSH_SECONDS", 1):
+            code = remote._before_push_stop(self.root, host, "big", TASK, head, head, self.wt, False)
+        self.assertLess(time.monotonic() - started, 15)
+        self.assertEqual(code, 75)
+        self.assertEqual(self.mirror_refs(), before)
+        got = outcome.latest(self.root / ".git", TASK)
+        self.assertEqual((got["class"], got["step"], got["reason"]), ("infra", "before_push", "before push: sleep timed out"))
+
+
 if __name__ == "__main__":
     unittest.main()
