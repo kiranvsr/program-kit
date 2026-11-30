@@ -102,7 +102,8 @@ ALL_KEYS = CHECK_KEYS + ("parallel_steps", "guarded_files", "tiers", "drift", "e
                          "research", "remote",  # drift, progress: `pk drift` only; research, remote: their commands (0.6.0)
                          "step_timeout", "lock", "e2e", "secret_scan",  # 0.6.1: KF-50, KF-52, KF-53, KF-21 and KF-55
                          "processes",  # 0.6.2, KF-60: pk sweep and pk drift's D9 only
-                         "gate_runs")  # 0.8.0, KF-79: the outcome classes (timeout_patterns)
+                         "gate_runs",  # 0.8.0, KF-79: the outcome classes (timeout_patterns)
+                         "cost")  # 0.8.0, KF-82: pk cost check only (check_since, expected)
 TIMED_STEPS = ("build", "compile_check", "test", "scan", "extra_gate", "plan", "e2e")  # step_timeout's steps (0.6.1)
 STEP_TIMEOUT_KEYS = ("default", *TIMED_STEPS, "scale")
 SCALE_KEYS = ("steps", "margin", "floor", "cap")
@@ -381,6 +382,9 @@ def _parse_checks(data, require: tuple[str, ...]) -> dict:
 
     checks["processes"] = sweep.parse(data.get("processes"))
     checks["gate_runs"] = outcome.parse(data.get("gate_runs"))
+    import cost  # late: read by pk cost alone (0.8.0)
+
+    checks["cost"] = cost.parse_config(data.get("cost"))
     for key in require:
         if not checks[key]:
             raise KitError(f"checks.yaml: {key} must list at least one command")
