@@ -2,8 +2,8 @@
 import _paths  # noqa: F401  (must come first: puts kit/scripts/ on sys.path)
 from _slow import skip_unless_slow
 import json
-import sys
 import shlex
+import sys
 import unittest
 from pathlib import Path
 from unittest import mock

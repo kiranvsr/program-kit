@@ -170,10 +170,6 @@ class BlindTests(ReviewBase):
             review.blind(self.root, "nope")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class Options(ReviewBase):
     AUTHOR = "## Storage\n- keep rows\n- drop rows\n\n## Naming\n- short\n"
     CHALLENGER = "## Storage\n- drop rows\n- archive rows\n\n## Extra\n- maybe\n"
@@ -198,6 +194,14 @@ class Options(ReviewBase):
         md, key = review.merge(TASK, review.parse_options(self.AUTHOR), review.parse_options(self.CHALLENGER))
         self.assertEqual(sorted(key["Storage"].values()), ["author", "both", "challenger"])
         self.assertEqual(md.count("drop rows"), 1)
+
+    def test_duplicate_within_one_file_is_not_both(self):
+        md, key = review.merge(TASK, review.parse_options("## P\n- x\n- x\n- y\n"),
+                               review.parse_options("## P\n- z\n- z\n"))
+        self.assertEqual(sorted(key["P"].values()), ["author", "author", "challenger"])
+        md, key = review.merge(TASK, review.parse_options("## P\n- x\n- x\n"), review.parse_options("## P\n- x\n"))
+        self.assertEqual(list(key["P"].values()), ["both"])
+        self.assertEqual(md.count("- "), 1)
 
     def test_point_only_in_challenger_is_appended(self):
         md, key = review.merge(TASK, review.parse_options(self.AUTHOR), review.parse_options(self.CHALLENGER))
@@ -228,3 +232,7 @@ class Options(ReviewBase):
     def test_duplicate_point_is_refused(self):
         with self.assertRaises(KitError):
             review.parse_options("## P\n- a\n## P\n- b\n")
+
+
+if __name__ == "__main__":
+    unittest.main()

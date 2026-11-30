@@ -161,7 +161,8 @@ def merge(task_id: str, author: dict, challenger: dict) -> tuple[str, dict]:
         source: dict[str, str] = {}
         for who, options in (("author", author), ("challenger", challenger)):
             for text in options.get(point, []):
-                source[text] = "both" if text in source else who
+                seen = source.get(text)  # `both` only when the other side has the same text, never a repeat in one
+                source[text] = who if seen in (None, who) else "both"
         ordered = sorted(source, key=lambda t: hashlib.sha256(f"{task_id}\0{point}\0{t}".encode()).hexdigest())
         if len(ordered) > len(string.ascii_uppercase):
             raise KitError(f"point {point!r} has more than {len(string.ascii_uppercase)} options")

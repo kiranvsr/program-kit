@@ -106,8 +106,9 @@ def load_config(root: Path) -> dict:
 def gaps(root: Path, records: list[dict], config: dict, task_id: str | None = None) -> list[dict]:
     """The cost rows a finished task lacks, as [{task, tier, role, want, have}], by task then in ROLES order.
 
-    Only when `config["check_since"]` is set: tasks whose record is `done` or `merged` with that terminal entry on
-    or after the date. Adopted tasks and imported lines are not checked. Report only: nothing is written."""
+    Only when `config["check_since"]` is set: tasks whose record is `done` or `merged` and whose first `done` or
+    `merged` entry is on or after the date, so work closed before it is never reported. Adopted tasks and imported
+    lines are not checked. Report only: nothing is written."""
     import status as status_module  # lazy: status imports the register, which nothing here needs otherwise
 
     since = config.get("check_since")
@@ -125,8 +126,8 @@ def gaps(root: Path, records: list[dict], config: dict, task_id: str | None = No
         name = item["task_id"]
         if item["status"] not in ("done", "merged") or task_id not in (None, name):
             continue
-        entries = [e for e in item["history"] if e.get("status") == item["status"]]
-        if not entries or str(entries[-1].get("at", ""))[:10] < since:
+        closed = [str(e.get("at", ""))[:10] for e in item["history"] if e.get("status") in ("done", "merged")]
+        if not closed or min(closed) < since:  # the first close counts: merged after done is not a new close
             continue
         tier = status_module.tier_of(item)
         key = "fast" if tier == "standard" and status_module.is_fast(item) else tier
@@ -328,10 +329,9 @@ def cmd_cost(args: argparse.Namespace) -> int:
         record = add(root, args.task, args.role, args.model, args.tokens, args.tools, args.seconds,
                      agent=args.agent, resume=args.resume)
         print(f"cost: {record['task']} {record['agent']} ({record['model']}) {record['tokens']} tokens")
-        counted = canonical_role(record["role"])
-        if counted != record["role"] or counted not in ROLES:
-            print(f"note: role {record['role']} is not one of {', '.join(ROLES)}; checks count it as "
-                  f"{counted if counted in ROLES else 'nothing'}", file=sys.stderr)
+        if canonical_role(record["role"]) not in ROLES:  # a spelling that counts (spec-qa, spec) needs no note
+            print(f"note: role {record['role']} is not one of {', '.join(ROLES)}; checks count it as nothing",
+                  file=sys.stderr)
         for row in flagged(read(root)):
             if (row["task"], row["agent"]) == (record["task"], record["agent"]):
                 print("past the threshold: " + _flag_line(row))
@@ -348,7 +348,13 @@ def cmd_cost(args: argparse.Namespace) -> int:
                                                                      if r.get("category") == category])[category]))
         for row in flagged(records, args.tokens, args.resumes):
             print("past the threshold: " + _flag_line(row))
-        missing = missing_lines(root, args.task)
+        try:
+            config = load_config(root)
+        except KitError as exc:  # the report still prints; `pk cost check` is the one that refuses
+            print(f"note: program/checks.yaml does not read ({' '.join(str(exc).split())}); cost rows not "
+                  f"checked", file=sys.stderr)
+            config = parse_config(None)
+        missing = gap_lines(gaps(root, read(root), config, args.task))
         if missing:
             print("missing cost rows:")
             print("\n".join(missing))

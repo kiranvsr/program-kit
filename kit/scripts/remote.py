@@ -842,6 +842,21 @@ def _write_new(target: Path, raw: bytes, mode: int | None) -> None:
     os.replace(tmp, target)
 
 
+def _link_new(target: Path, raw: bytes) -> bool:
+    """Write `target` only when it does not exist: a temp file hard-linked to its name, so an existing file is never
+    replaced, not even by a writer that came first in between; False when the name was taken."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    tmp.write_bytes(raw)
+    try:
+        os.link(tmp, target)
+    except FileExistsError:
+        return False
+    finally:
+        tmp.unlink()
+    return True
+
+
 def _bring_records(wt: Path, task_id: str, files: list[tuple[str, bytes]], kinds: tuple[str, ...],
                    pointer: bool) -> list[str]:
     """Write the copied-back records (and, with `pointer`, latest.json) into the task worktree; the paths written.
@@ -1004,9 +1019,10 @@ def _marks_lines(task_id: str) -> list[str]:
     from a folder beside it (a partial copy is never a mark); a failure is said and the step runs on."""
     steps = f"\"$(git rev-parse --path-format=absolute --git-common-dir)\"/{keptlogs.DIR}/{_q(task_id)}/{stepmarks.DIR}"
     return [f"d={steps}",
-            "mkdir -p \"$d\" && t=$(mktemp -d \"$d/.in.XXXXXX\") && { tar -xf - -C \"$t\" && "
+            "mkdir -p \"$d\" && t=$(mktemp -d \"$d/.in.XXXXXX\") && { tar -xf - -C \"$t\" 2>/dev/null && "
             "for f in \"$t\"/[0-9a-f]*.json; do [ -f \"$f\" ] || continue; mv -f \"$f\" \"$d\"/; done; "
-            "rm -rf \"$t\"; } || echo 'step marks: could not be placed on the lane; the gate runs on' >&2"]
+            "r=$?; rm -rf \"$t\"; [ $r = 0 ]; } || "
+            "echo 'step marks: could not be placed on the lane; the gate runs on' >&2"]
 
 
 def _lane_marks(root: Path, settings: dict, lane: str, task_id: str) -> None:
@@ -1019,7 +1035,7 @@ def _lane_marks(root: Path, settings: dict, lane: str, task_id: str) -> None:
         found = _fetch_files(settings, f"{settings['base']}/{lane}", listing)
         for name, raw in sorted(found):
             base = PurePosixPath(name).name
-            if not stepmarks.NAME.match(base) or (here / base).exists():
+            if not stepmarks.NAME.match(base):
                 continue
             try:
                 mark = json.loads(raw.decode("utf-8"))
@@ -1028,8 +1044,8 @@ def _lane_marks(root: Path, settings: dict, lane: str, task_id: str) -> None:
             if not stepmarks.valid(mark, base[:-5]):
                 continue
             mark["where"] = f"{var}:{lane}"
-            _write_new(here / base, (json.dumps(mark, indent=2, sort_keys=True) + "\n").encode("utf-8"), None)
-            wrote += 1
+            if _link_new(here / base, (json.dumps(mark, indent=2, sort_keys=True) + "\n").encode("utf-8")):
+                wrote += 1
     except (KitError, tarfile.TarError, OSError, EOFError) as exc:
         _say(f"step marks: none copied back from the lane ({gate._show(_scrub(settings, str(exc)))})")
         return

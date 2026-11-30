@@ -80,6 +80,31 @@ class CostExpectedTests(ExpectedRowsBase):
         self.checks()
         self.assertEqual(self.cost_check(), (0, "", ""))
 
+    def test_task_done_before_check_since_and_merged_after_is_ignored(self):
+        self.status(TID, state="merged", tier="light", history=[
+            {"status": "in_progress", "role": "controller", "at": "2026-10-20T10:00:00Z"},
+            {"status": "done", "role": "qa", "at": "2026-10-31T10:00:00Z"},
+            {"status": "merged", "role": "controller", "at": "2026-11-02T10:00:00Z"}])
+        self.status(T2, state="merged", tier="light", history=[
+            {"status": "done", "role": "qa", "at": "2026-11-01T00:00:00Z"},
+            {"status": "merged", "role": "controller", "at": "2026-11-02T10:00:00Z"}])
+        self.checks()
+        self.assertEqual(self.cost_check(), (1, f"{T2} (light): implementer 0 of 1\n", ""))
+
+    def test_report_with_unreadable_checks_yaml_is_check_off_with_a_note(self):
+        self.status(TID)
+        self.rows(TID, "implementer")
+        for text in ("cost: [unclosed\n", "cost:\n  check_since: 11/01\n"):
+            with self.subTest(text=text):
+                (self.root / "program" / "checks.yaml").write_text(text)
+                code, out, err = self.cli("cost", "cost", "report")
+                self.assertEqual(code, 0)
+                self.assertIn(TID, out)
+                self.assertNotIn("missing cost rows", out)
+                self.assertEqual(len(err.splitlines()), 1, err)
+                self.assertTrue(err.startswith("note: "), err)
+                self.assertIn("checks.yaml", err)
+
     def test_adopted_task_and_imported_lines_are_ignored(self):
         self.status(TID, state="adopted", legacy_status="done", references=[],
                     history=[{"status": "adopted", "role": "controller", "at": "2026-11-20T10:00:00Z"}])
@@ -122,11 +147,14 @@ class CostExpectedTests(ExpectedRowsBase):
         self.assertIn("checks count it as nothing", err)
         code, out, err = self.cli("cost", "cost", "add", "--task", TID, "--role", "spec", "--model", "m",
                                   "--tokens", "5")
-        self.assertIn("checks count it as spec_author", err)
+        self.assertEqual((code, err), (0, ""))  # an alias counts as spec_author: no note
+        code, out, err = self.cli("cost", "cost", "add", "--task", TID, "--role", "Spec-QA", "--model", "m",
+                                  "--tokens", "5")
+        self.assertEqual((code, err), (0, ""))
         code, out, err = self.cli("cost", "cost", "add", "--task", TID, "--role", "qa", "--model", "m",
                                   "--tokens", "5")
         self.assertEqual(err, "")
-        self.assertEqual(len(cost.read(self.root)), 3)
+        self.assertEqual(len(cost.read(self.root)), 4)
 
     def test_handoff_line_when_gaps(self):
         self.status(TID)

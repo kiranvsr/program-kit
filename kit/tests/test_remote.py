@@ -3,14 +3,14 @@ section. A fake ssh (an executable that drops the options and the host and runs 
 stands in for the machine; a local directory holds the bare mirror and the lanes. From 0.7.2 two fake hosts, each a
 home of its own, stand in for several machines (hosts_env, lane sizes, lane worktree clean-up, status)."""
 import _paths  # noqa: F401  (must come first: puts kit/scripts/ on sys.path)
-import os
 import io
 import json
+import os
 import shutil
 import subprocess
 import sys
-import tempfile
 import tarfile
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -271,7 +271,6 @@ class Run(RemoteBase):
         self.assertIn(f"o on lanes-host:lane2 at", result.stderr)
         self.assertTrue((self.machine / "lane2.log").exists())
         self.assertFalse((self.machine / "lane1.log").exists())
-
 
 
 # --- 0.7.2: several hosts, lane sizes, lane worktree clean-up, status -------------------------------------------
@@ -690,7 +689,6 @@ class Doctor(TwoHosts):
         self.assertIn("remote doctor: problems found", out)
         self.assert_no_destination(result)
         self.assertNotIn("gone-host", out + result.stderr)
-
 
 
 LANE_PREPARER = """import json
@@ -1235,10 +1233,6 @@ class Preflight(TwoHosts):
         self.assertNotIn("doctor", remote.parse(good))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 # A stand-in for `pk gate handback` on the lane that uses the lane's own stepmarks: a mark of the fixed tree key is
 # resumed (the gate's own line) or else saved, with the kit's `where`, and the gate then fails at its plan step.
 MARK_KEY = "ab" * 32
@@ -1374,3 +1368,7 @@ class MarksBack(unittest.TestCase):
         with tarfile.open(fileobj=io.BytesIO(data)) as archive:
             self.assertEqual(archive.getnames(), [f"{'ab' * 32}.json"])
         self.assertIsNone(remote._marks_tar(self.root, "NOPE-1"))
+
+
+if __name__ == "__main__":
+    unittest.main()
