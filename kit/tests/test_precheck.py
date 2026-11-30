@@ -328,6 +328,70 @@ CALC_TEST = ("import unittest\nimport calc\n\n\nclass T(unittest.TestCase):\n"
              "    def test_add(self):\n        self.assertEqual(calc.add(2, 3), 5)\n")
 
 
+class GuardedScopeTests(unittest.TestCase):
+    """PC-9 (0.8.0, KF-87): a guarded file the SPEC's Scope In names needs a `Guarded edit:` line."""
+
+    GUARDED = ["ci/pinned.go", "pinned/"]
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="precheck-guarded-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.repo = self.tmp / "repo"
+        self.repo.mkdir()
+        git(self.repo, "init", "-q", "-b", "main")
+        write(self.repo / "src/a.py", "A = 1\n")
+        self.set_checks({"build": [], "test": [], "scan": [], "guarded_files": self.GUARDED})
+        self.folder = self.tmp / "T-1"
+        write(self.folder / "PLAN.md", "# Plan\n\n## Exact Commands\n\n$ echo one\n")
+
+    def set_checks(self, data):
+        if data is None:
+            (self.repo / "program/checks.yaml").unlink()
+        else:
+            write_yaml(self.repo / "program/checks.yaml", data)
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-qm", "main", "--allow-empty")
+
+    def found(self, spec):
+        write(self.folder / "SPEC.md", spec)
+        return [line for line in (str(f) for f in sp.precheck(self.folder, self.repo, notes=[]))
+                if line.startswith("PC-9 ")]
+
+    def test_pc9_flags_guarded_path_in_scope_in_without_line(self):
+        found = self.found("# Spec\n\n## Scope In\n\n- the pin in `ci/pinned.go`\n\n## Scope Out\n\nnothing\n")
+        self.assertEqual(found, ['PC-9 SPEC.md:5 ci/pinned.go is a guarded file; add "Guarded edit: ci/pinned.go" '
+                                 'with the approving ruling, or keep it out of scope'])
+        out = subprocess.run([sys.executable, "-B", str(PK), "spec", "precheck", str(self.folder)],
+                             cwd=self.repo, capture_output=True, text=True)
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+
+    def test_pc9_accepts_guarded_path_with_guarded_edit_line(self):
+        self.assertEqual(self.found("# Spec\n\n## Scope In\n\n- `ci/pinned.go`\n\nGuarded edit: ci/pinned.go\n"), [])
+        self.assertEqual(self.found("# Spec\n\n## Scope In\n\n- `pinned/x.txt`\n\nGuarded edit: pinned/\n"), [])
+
+    def test_pc9_ignores_guarded_path_outside_scope_in(self):
+        spec = ("# Spec\n\nWe leave `ci/pinned.go` alone.\n\n## Scope In\n\n- `src/a.py`\n\n"
+                "## Scope Out\n\n- `ci/pinned.go`\n")
+        self.assertEqual(self.found(spec), [])
+
+    def test_pc9_without_guarded_files_is_silent(self):
+        spec = "# Spec\n\n## Scope In\n\n- `ci/pinned.go`\n"
+        self.set_checks({"build": [], "test": [], "scan": []})
+        self.assertEqual(self.found(spec), [])
+        self.set_checks(None)
+        self.assertEqual(self.found(spec), [])
+
+    def test_pc9_finds_dot_slash_list_items_and_several_paths_on_a_line(self):
+        found = self.found("# Spec\n\n## Scope In\n\n* edit `src/a.py`, `./ci/pinned.go` and `pinned/k.txt`\n"
+                           "- `pinned/other.txt`\n")
+        self.assertEqual([line.split()[2] for line in found], ["ci/pinned.go", "pinned/k.txt", "pinned/other.txt"])
+        self.assertTrue(all(" SPEC.md:" in line for line in found), found)
+
+    def test_pc9_directory_entry_matches_as_the_gate_does(self):
+        # `pinned/` guards what is under it, not a sibling that only shares the prefix, nor the bare name
+        self.assertEqual(self.found("# Spec\n\n## Scope In\n\n- `pinned-other/x.txt` and `pinned.txt`\n"), [])
+
+
 class BuildTests(unittest.TestCase):
     """`--build`: each plant row's replacement, applied to a mirror of the stand-in, runs main's build commands."""
 

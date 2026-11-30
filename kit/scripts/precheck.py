@@ -34,6 +34,12 @@ there is none. `note:` lines say what was skipped and why; they are not findings
   PC-8  (0.6.1, KF-21) the project's secret scanner finds nothing in copies of the task folder, `standin.patch`
         included: the commands of `secret_scan`, else `progress.scan`, of `program/checks.yaml` on the base
         (`scan.py`). Without a scanner there is a note; without a checks.yaml, nothing.
+  PC-9  (0.8.0, KF-87) every path the SPEC's `## Scope In` section names in backticks (with a `/` or a file suffix;
+        a leading `./` is dropped) that `guarded_files` of `program/checks.yaml` on the base guards, by the gate's
+        own matching (`gate.guard_entry`: an exact path, or a directory entry ending in `/`), and that no `Guarded
+        edit:` line of the SPEC allows (the path, or its directory entry), is a finding at its first line:
+        `PC-9 SPEC.md:<line> <path> is a guarded file; add "Guarded edit: <path>" with the approving ruling, or
+        keep it out of scope`. Silent without a checks.yaml, without `guarded_files`, or without a SPEC.
 
 The code is the stand-in (`standin.patch` applied to main) or, without one, the tip of the task branch
 (`task/<folder name>`, else `origin/task/<folder name>`); with neither, the checks that need the code are skipped
@@ -835,6 +841,40 @@ def check_secrets(folder, root, base, findings, notes):
                                 "text, or re-cut the stand-in without the flagged literal)"))
 
 
+_BACKTICKED = re.compile(r"`([^`\s]+)`")
+
+
+def check_guarded(folder, root, base, findings):
+    """PC-9: guarded files the SPEC's Scope In names without a `Guarded edit:` line (see the module text)."""
+    import gate  # late: the gate imports most of the kit
+
+    spec = folder / "SPEC.md"
+    if not spec.exists():
+        return
+    try:
+        entries = [gate._norm_guard(e) for e in gate.load_checks_at(root, base)["guarded_files"]]
+    except KitError:
+        return
+    if not entries:
+        return
+    text = read_text(spec)
+    allowed = gate.guarded_edit_lines(text)
+    seen = set()
+    for heading, lines in sections(text):
+        if heading.strip().lower() != "scope in":
+            continue
+        for n, line in lines:
+            for token in _BACKTICKED.findall(line):
+                path = gate._norm_guard(token)
+                if path in seen or not ("/" in path or re.search(r"\.\w+\Z", path)):
+                    continue
+                entry = gate.guard_entry(path, entries)
+                if entry and path not in allowed and entry not in allowed:
+                    seen.add(path)
+                    findings.append(Finding("PC-9", f"{spec.name}:{n}", f'{path} is a guarded file; add "Guarded '
+                                            f'edit: {path}" with the approving ruling, or keep it out of scope'))
+
+
 def check_commands(folder, findings):
     import gate  # late: the gate imports most of the kit
 
@@ -945,6 +985,7 @@ def precheck(folder, root, build=False, timeout=None, notes=None, require_plants
             check_stale_base(patch, repo, findings, notes, base)
         check_commands(folder, findings)
         check_secrets(folder, root, base, findings, notes)
+        check_guarded(folder, root, base, findings)
         if build:
             if code_ref is None:
                 notes.append("--build needs the code (a stand-in that applies, or the task branch): nothing built")
