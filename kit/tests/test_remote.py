@@ -964,5 +964,61 @@ class KeptLogsOnALane(TwoHosts):
         self.assertEqual(os.listdir(kept), [TASK])
 
 
+# A stand-in for `pk gate handback` on the lane whose test step is a missing tool (exit 127): it writes the gate's own
+# outcome record with the lane's kit and exits 75, as the real gate does for an infra failure (KF-79).
+FAKE_INFRA_GATE = """import os
+import subprocess
+import sys
+
+sys.path.insert(0, os.path.join(os.getcwd(), "kit", "scripts"))
+import outcome
+
+task = sys.argv[sys.argv.index("handback") + 1]
+common = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], capture_output=True,
+                        text=True, check=True).stdout.strip()
+cls, reason = outcome.classify("test", ["vitest"], 127, "", [])
+rec = outcome.record(task_id=task, kind="handback", result="fail", cls=cls, step="test", reason=reason, head="a" * 40,
+                     main="b" * 40, where="local")
+outcome.write(__import__("pathlib").Path(common), task, rec)
+print(outcome.line(rec))
+sys.exit(outcome.exit_code(rec))
+"""
+
+
+class Outcomes(TwoHosts):
+    """KF-79: the lane's gate outcome comes back; a lane that does not answer is an infra outcome here."""
+
+    def setUp(self):
+        super().setUp()
+        (self.root / "fake_gate.py").write_text(FAKE_INFRA_GATE)
+        self.write_section(wrap=["python3", "fake_gate.py"])
+        self.common = self.root / ".git"
+
+    def test_lane_outcome_is_copied_back(self):
+        import outcome
+        result = self.pk("gate", TASK, "--host", "PK_A", "--lane", "big")
+        self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
+        got = outcome.latest(self.common, TASK)
+        self.assertEqual((got["class"], got["where"], got["step"]), ("infra", "PK_A:big", "test"))
+        self.assertEqual(got["reason"], "missing tool: vitest")
+        files = sorted(p.name for p in (self.common / "pk-logs" / TASK).glob("*-outcome.json"))
+        self.assertEqual(len(files), 1)
+        self.assertRegex(files[0], r"^PK_A-big-[0-9]{8}T[0-9]{6}Z-outcome\.json$")
+        self.assertIn("gate outcome copied to", result.stderr)
+
+    def test_ssh_255_writes_unreachable_infra_and_exits_75(self):
+        import outcome
+        ssh = self.bin / "ssh255"
+        ssh.write_text(f'#!/bin/sh\ncase "$*" in *"gate handback"*) exit 255 ;; esac\nexec {self.bin / "ssh"} "$@"\n')
+        ssh.chmod(0o755)
+        result = self.pk("gate", TASK, "--host", "PK_A", "--lane", "big", env={**self.env, "PK_REMOTE_SSH": str(ssh)})
+        self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
+        got = outcome.latest(self.common, TASK)
+        self.assertEqual((got["class"], got["kind"], got["where"]), ("infra", "remote", "PK_A:big"))
+        self.assertEqual(got["reason"], "lane unreachable (ssh exit 255)")
+        self.assertEqual(list((self.common / "pk-logs" / TASK).glob("PK_A-*")), [])
+        self.assertNotIn("copied back", result.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

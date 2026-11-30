@@ -251,5 +251,30 @@ class HandbackOutcome(HandbackBase):
         self.assertEqual(json.loads(files[0].read_text())["task"], TASK)
 
 
+class GateOutcomeCommand(HandbackOutcome):
+    def run_outcome(self, *extra):
+        import io
+        import contextlib
+        import pk
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), mock.patch("gate.find_root", return_value=self.root):
+            code = pk.main(["gate", "outcome", TASK, *extra])
+        return code, out.getvalue()
+
+    def test_gate_outcome_command_prints_latest(self):
+        outcome.write(self.common(), TASK, outcome.record(task_id=TASK, kind="remote", result="fail", cls="infra",
+                                                          step="test", reason="killed by SIGKILL", head=H, main=M,
+                                                          where="PK_A:big"))
+        code, out = self.run_outcome()
+        self.assertEqual(code, 0)
+        self.assertRegex(out, r"^gate outcome: fail, infra \(killed by SIGKILL\) at test \(PK_A:big, "
+                              r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z\)\n$")
+        code, out = self.run_outcome("--json")
+        self.assertEqual((code, json.loads(out)["where"]), (0, "PK_A:big"))
+
+    def test_gate_outcome_without_any_prints_none(self):
+        self.assertEqual(self.run_outcome(), (0, f"no gate outcome for {TASK}\n"))
+
+
 if __name__ == "__main__":
     unittest.main()

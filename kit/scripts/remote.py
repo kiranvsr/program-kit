@@ -99,6 +99,7 @@ from __future__ import annotations
 
 import argparse
 import io
+import json
 import os
 import re
 import shlex
@@ -114,6 +115,7 @@ import gate
 import keptlogs
 import latework
 import lock
+import outcome
 import plants as plants_module
 import store
 from common import KitError, find_root, git
@@ -856,6 +858,58 @@ def _kept_digests(root: Path, settings: dict, lane: str, task_id: str, stamp: st
              "(or --grep PATTERN, or --copy DEST)")
 
 
+SSH_FAILED = 255  # ssh's own exit code when the connection or the login fails
+
+
+def _common(root: Path) -> Path:
+    return Path(git(root, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+
+
+def _unreachable(root: Path, settings: dict, lane: str, task_id: str, head: str, main: str) -> int:
+    """The lane did not answer (ssh exit 255): an `infra` outcome here, nothing copied back, exit 75 (KF-79)."""
+    rec = outcome.record(task_id=task_id, kind="remote", result="fail", cls="infra", step="remote",
+                         reason=f"lane unreachable (ssh exit {SSH_FAILED})", head=head, main=main,
+                         where=f"{settings['host_var']}:{lane}")
+    try:
+        outcome.write(_common(root), task_id, rec)
+    except (KitError, OSError, ValueError) as exc:
+        _say(f"gate outcome file: none ({gate._show(exc)})")
+    _say(outcome.line(rec))
+    _say(f"exit {outcome.EXIT_RETRYABLE}; the lane did not answer, so nothing came back: run the gate again")
+    return outcome.EXIT_RETRYABLE
+
+
+def _lane_outcome(root: Path, settings: dict, lane: str, task_id: str, stamp: str, code: int, head: str,
+                  main: str) -> None:
+    """Copy this run's outcome record back from the lane as `<VAR>-<lane>-<stamp>-outcome.json` beside the kept logs,
+    its `where` now `<VAR>:<lane>`."""
+    listing = (f"{{ d=\"$(git rev-parse --git-common-dir)\"/{keptlogs.DIR}/{_q(task_id)}; if [ -d \"$d\" ]; then "
+               f"find \"$d\" -maxdepth 1 -type f -name {_q(stamp + '-outcome*.json')} -print0; fi; }}")
+    var, found = settings["host_var"], []
+    try:
+        found = _fetch_files(settings, f"{settings['base']}/{lane}", listing)
+    except KitError as exc:
+        _say(f"the lane's gate outcome did not come back: {exc}")
+    here = keptlogs.folder(_common(root), task_id)
+    for name, raw in sorted(found):
+        base = PurePosixPath(name).name
+        if not (base.startswith(stamp + "-outcome") and base.endswith(".json")):
+            continue
+        try:
+            rec = json.loads(raw.decode("utf-8"))
+            if not isinstance(rec, dict) or not isinstance(rec.get("at"), str):
+                raise ValueError("not an outcome record")
+            rec["where"] = f"{var}:{lane}"
+            data = (json.dumps(rec, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        except ValueError as exc:
+            _say(f"the lane's gate outcome {base} is not readable: {exc}")
+            continue
+        here.mkdir(parents=True, exist_ok=True)
+        target = here / f"{var}-{lane}-{base}"
+        _write_new(target, data, None)
+        _say(f"gate outcome copied to {target}")
+
+
 # --- the steps ----------------------------------------------------------------------------------------------
 
 def _task_checks(root: Path, task_id: str, branch: str, kind: str) -> Path:
@@ -955,6 +1009,8 @@ def _step(root: Path, settings: dict, task_id: str, branch: str, kind: str, pk_a
     _push(root, settings, refspecs)
     _say(f"{task_id} {kind} on {_label(settings)}:{lane} at {head[:12]}: {shlex.join(command)}")
     proc = _remote(settings, script)
+    if kind == "gate" and proc.returncode == SSH_FAILED:  # ssh itself failed: the lane never answered (KF-79)
+        return _unreachable(root, settings, lane, task_id, head, main_sha)
     lane_dir = f"{settings['base']}/{lane}"
     lane_wt = f"{lane_dir}/.worktrees/{name}"
     folder = f"{store.BASE}/{task_id}"
@@ -969,6 +1025,8 @@ def _step(root: Path, settings: dict, task_id: str, branch: str, kind: str, pk_a
                                  (store.PLANTS,), False)
     for path in written:
         _say(f"copied back {path}")
+    if kind == "gate":
+        _lane_outcome(root, settings, lane, task_id, stamp, proc.returncode, head, main_sha)
     if kind == "gate" and proc.returncode != 0:
         _kept_digests(root, settings, lane, task_id, stamp)
     if kind == "plants" and written:

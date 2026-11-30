@@ -32,6 +32,7 @@ import ctlstate
 import ext
 import feedback as feedback_module
 import handoff as handoff_module
+import outcome as outcome_module
 import register as register_module
 import status as status_module
 import store
@@ -176,6 +177,18 @@ def _table(head: list[str], rows: list[list[str]], empty: str) -> str:
     return f"<table><thead><tr>{''.join(f'<th>{_e(h)}</th>' for h in head)}</tr></thead><tbody>{cells}</tbody></table>"
 
 
+def _last_gate(common: Path | None, row: dict) -> str:
+    """The Last gate cell of an in-flight task: its latest outcome (class and step, where, when); '' for any other
+    task or one with none (0.8.0, KF-79)."""
+    if common is None or row["status"] not in ("in_progress", "review"):
+        return ""
+    rec = outcome_module.latest(common, row["id"])
+    if rec is None:
+        return ""
+    what = "pass" if rec.get("result") == "pass" else f"{rec.get('class', '?')} at {rec.get('step', '?')}"
+    return f"{_e(what)}<br><span class=meta>{_e(rec.get('where', '?'))}, {_e(rec.get('at', '?'))}</span>"
+
+
 def render(root: Path) -> tuple[str, dict]:
     """(the page, a summary {tasks, gates, tokens}) for the checkout at `root`."""
     root = Path(root)
@@ -201,6 +214,10 @@ def render(root: Path) -> tuple[str, dict]:
     states = _shown_states(counts, is_adopted)
     references_html = _references_html(_reference_rows(root, status_module.list_all(root)))
 
+    try:
+        common = Path(git(root, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+    except KitError:
+        common = None
     phases: dict[str, list[dict]] = {}
     for row in rows:
         phases.setdefault(row["phase"], []).append(row)
@@ -209,8 +226,9 @@ def render(root: Path) -> tuple[str, dict]:
         f"{sum(r['status'] in ('done', 'merged') for r in tasks)} of {len(tasks)} done"
         + (f", {sum(r['status'] == 'adopted' for r in tasks)} adopted" if "adopted" in states else "") + "</span>"
         f'<span class="bar">{_bar({s: sum(r["status"] == s for r in tasks) for s in ORDER})}</span></summary>'
-        + _table(["Task", "Title", "Status", "Tier"],
-                 [[f"<code>{_e(r['id'])}</code>", _e(r["title"]), _chip(r["status"]), _e(r["tier"])] for r in tasks],
+        + _table(["Task", "Title", "Status", "Tier", "Last gate"],
+                 [[f"<code>{_e(r['id'])}</code>", _e(r["title"]), _chip(r["status"]), _e(r["tier"]),
+                   _last_gate(common, r)] for r in tasks],
                  "no tasks")
         + "</details>" for phase, tasks in phases.items()) or '<p class="empty">No register yet (stage 6).</p>'
     tiles = "".join(f'<div class="tile"><div class="n">{_e(n)}</div><div class="l">{_e(label)}</div></div>'

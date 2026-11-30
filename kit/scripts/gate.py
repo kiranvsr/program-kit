@@ -2214,10 +2214,25 @@ def _report(problems: list[str]) -> int:
     return 1
 
 
+def _show_outcome(root, task_id: str, as_json: bool) -> int:
+    """`pk gate outcome ID [--json]`: the task's latest gate outcome (0.8.0, KF-79); exits 0 with or without one."""
+    common = Path(git(root, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+    rec = outcome.latest(common, task_id)
+    if rec is None:
+        _out(f"no gate outcome for {task_id}")
+    elif as_json:
+        _out(json.dumps(rec, sort_keys=True))  # one line: `_out` escapes control characters
+    else:
+        _out(f"{outcome.line(rec)} ({rec.get('where', '?')}, {rec.get('at', '?')})")
+    return 0
+
+
 def cmd_gate(args: argparse.Namespace) -> int:
     action = getattr(args, "gate_action", None)
-    if action not in ("handback", "merge-check", "binding", "rejudge", "plants", "claims", "validate"):
-        raise KitError("gate needs an action: handback, merge-check, binding, rejudge, plants, claims or validate")
+    if action not in ("handback", "merge-check", "binding", "rejudge", "plants", "claims", "validate",
+                      "outcome"):
+        raise KitError("gate needs an action: handback, merge-check, binding, rejudge, plants, claims, validate or "
+                       "outcome")
     if action == "rejudge":
         import rejudge  # late: rejudge imports this module
 
@@ -2227,6 +2242,8 @@ def cmd_gate(args: argparse.Namespace) -> int:
 
         return plants.cmd_plants(args)
     root = find_root()
+    if action == "outcome":
+        return _show_outcome(root, args.task_id, args.json)
     import lock as lock_module  # a signal while the gate waits for or holds the heavy lock (0.6.1)
 
     try:
@@ -2277,6 +2294,9 @@ def _configure(parser: argparse.ArgumentParser) -> None:
     import plants  # late: plants imports this module
 
     plants.configure(actions)
+    last = actions.add_parser("outcome", help="the task's latest gate outcome (class, step, where, when)")
+    last.add_argument("task_id", metavar="ID", help="task ID, for example P0-M01-S01-T01")
+    last.add_argument("--json", action="store_true", help="print the stored record as JSON")
     make = actions.add_parser("claims", help="write the claim documents of a gate")
     make.add_argument("gate", metavar="GATE", help="gate ID, for example G-P0")
     check = actions.add_parser("validate", help="fail on drift between claim documents and a recomputation")
@@ -2284,5 +2304,5 @@ def _configure(parser: argparse.ArgumentParser) -> None:
 
 
 def register(add_command) -> None:
-    add_command("gate", cmd_gate, help="gate runner: handback, merge-check, binding, rejudge, plants, claims, validate",
+    add_command("gate", cmd_gate, help="gate runner: handback, merge-check, binding, rejudge, plants, claims, validate, outcome",
                 configure=_configure)

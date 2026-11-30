@@ -7,7 +7,7 @@ from pathlib import Path
 import cost
 import dashboard
 import status
-from common import KitError, write_json, write_yaml
+from common import KitError, git, write_json, write_yaml
 from test_register import reg, task
 from test_worktree import commit_all, make_repo, run_cli
 
@@ -49,6 +49,18 @@ class DashboardTests(unittest.TestCase):
         for external in ("<script", "<link", "src=", "@import", "url(", "//"):
             self.assertNotIn(external, page.lower().replace("<!doctype", ""))
         self.assertIsNone(re.search(r"\d{4}-\d\d-\d\dT\d\d:\d\d", page))  # no wall-clock time
+
+    def test_dashboard_shows_last_gate_for_in_progress_task(self):
+        import outcome
+        common = Path(git(self.root, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+        for task_id in (T1, T2):
+            outcome.write(common, task_id, outcome.record(task_id=task_id, kind="remote", result="fail", cls="infra",
+                                                          step="test", reason="r", head="a" * 40, main="b" * 40,
+                                                          where="PK_A:big"))
+        page, _ = dashboard.render(self.root)
+        self.assertIn("<th>Last gate</th>", page)
+        self.assertIn("infra at test<br><span class=meta>PK_A:big, ", page)
+        self.assertEqual(page.count("infra at test"), 1)  # T2 is not in flight
 
     def test_the_same_state_gives_the_same_bytes_and_nothing_tracked_changes(self):
         run_cli("dashboard", self.root, "dashboard", str(self.out))
