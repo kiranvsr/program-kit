@@ -70,6 +70,11 @@ class AddTests(LessonBase):
             self.add(cue="a\nb")
         self.assertEqual(self.add(cue="x" * 120)["id"], "L-0001")
 
+    def test_lesson_text_over_400_is_refused(self):
+        with self.assertRaisesRegex(KitError, "at most 400"):
+            self.add(lesson="x" * 401)
+        self.assertEqual(self.add(lesson="x" * 400)["id"], "L-0001")
+
     def test_retired_lesson_is_not_active_and_needs_an_existing_ruling(self):
         self.add()
         self.add()
@@ -182,3 +187,11 @@ class BookkeepingTests(LessonBase):
         self.assertIn("Lessons: 2 active", handoff.render(self.root))
         lessons.retire(self.root, "L-0001", "R1")
         self.assertIn("Lessons: 1 active", handoff.render(self.root))
+
+    def test_a_malformed_lessons_file_does_not_block_the_handoff_or_record(self):
+        self.add()
+        with open(self.root / lessons.LESSON_FILE, "a") as handle:
+            handle.write("not json\n")
+        self.assertNotIn("Lessons:", handoff.render(self.root))
+        code, out, err = self.cli("tracker", "record", "--ruling", "Another ruling.")
+        self.assertEqual(code, 0, err)

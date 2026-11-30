@@ -938,11 +938,16 @@ def _common(root: Path) -> Path:
 
 
 def _infra(root: Path, settings: dict, lane: str, task_id: str, head: str, main: str, reason: str, then: str,
-           cls: str = "infra", step: str = "remote", code: int = outcome.EXIT_RETRYABLE) -> int:
+           cls: str = "infra", step: str = "remote", code: int = outcome.EXIT_RETRYABLE, where: str | None = None,
+           demote: bool = False) -> int:
     """A remote-kind outcome (default `infra`) written here and said, then exit 75 (`code`; KF-79, KF-83, KF-86);
-    `then` is the last line."""
+    `then` is the last line; `where` names a local place (default the host and lane); `demote` lets a repeat at the
+    same head, main and step become a `test` outcome, its exit then 1."""
     rec = outcome.record(task_id=task_id, kind="remote", result="fail", cls=cls, step=step,
-                         reason=reason, head=head, main=main, where=f"{settings['host_var']}:{lane}")
+                         reason=reason, head=head, main=main, where=where or f"{settings['host_var']}:{lane}")
+    if demote:
+        rec = outcome.demote_repeat(_common(root), task_id, rec)
+        code = outcome.exit_code(rec)
     try:
         outcome.write(_common(root), task_id, rec)
     except (KitError, OSError, ValueError) as exc:
@@ -1173,6 +1178,13 @@ def _step(root: Path, settings: dict, task_id: str, branch: str, kind: str, pk_a
         stopped = _before_push_stop(root, settings, lane, task_id, head, main_sha, wt, no_before_push)
         if stopped is not None:
             return stopped
+    if _sha(root, f"refs/heads/{branch}") != head:  # the preflight and the checks sit between the read and the push
+        reason, then = f"{branch} moved during the checks", "nothing was pushed: run again"
+        if kind == "gate":
+            return _infra(root, settings, lane, task_id, head, main_sha, reason + "; run again", then, cls="refused",
+                          code=1, where="local")
+        _say(f"{reason}; {then}")
+        return 1
     marks = _marks_tar(root, task_id) if resume else None  # built after the preflight, before the push
     script = lane_script(marks)
     _push(root, settings, refspecs)
@@ -1426,8 +1438,11 @@ def _preflight_stop(root: Path, settings: dict, lane: str, kind: str, ident: str
 def _check_run(argv: list[str], wt: Path, env: dict) -> tuple[int | None, str]:
     """(exit code, output) of one check run without a shell, in `wt`, its own process group killed on a timeout
     (None, whatever it printed)."""
-    proc = subprocess.Popen(argv, cwd=str(wt), env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, start_new_session=True)
+    try:
+        proc = subprocess.Popen(argv, cwd=str(wt), env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, start_new_session=True)
+    except OSError as exc:  # not found, not executable: a failed check, not a traceback
+        return 127, f"cannot run {argv[0]}: {exc}"
     try:
         out, _ = proc.communicate(timeout=BEFORE_PUSH_SECONDS)
         return proc.returncode, out.decode("utf-8", "replace")
@@ -1463,13 +1478,14 @@ def _before_push_stop(root: Path, settings: dict, lane: str, task_id: str, head:
             continue
         if code is None:
             return _infra(root, settings, lane, task_id, head, main, f"before push: {argv[0]} timed out",
-                          "a check timed out, so nothing was pushed: run the gate again", step="before_push")
+                          "a check timed out, so nothing was pushed: run the gate again", step="before_push",
+                          where="local", demote=True)
         _say(f"before push: {shown} exited {code}")
         for line in text.splitlines()[-SHOWN_LINES:]:
             _say(_scrub(settings, gate._show(line[:SHOWN_WIDTH])))
         return _infra(root, settings, lane, task_id, head, main, f"{argv[0]} exited {code}",
                       "a check failed, so nothing was pushed: fix it, then run the gate again", cls="test",
-                      step="before_push", code=1)
+                      step="before_push", code=1, where="local")
     _say(f"before push: ok ({len(checks)} check(s))")
     return None
 

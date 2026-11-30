@@ -189,7 +189,10 @@ def render(root: Path, main: str = "main") -> str:
     feedback_line = feedback_module.handoff_line(root)  # 0.6.0: only with program/beta-feedback.md
     if feedback_line:
         now.append(_line(feedback_line))
-    lessons_active = len(lessons_module.active(root))
+    try:
+        lessons_active = len(lessons_module.active(root))
+    except KitError:
+        lessons_active = 0  # a lessons file that does not read is `pk lesson list`'s to refuse, not the hand-off's
     if lessons_active:
         now.append(f"Lessons: {lessons_active} active")
     now += [_line(line) for line in ext.handoff_lines(root)]  # 0.7.0: the extensions' lines, after the kit's

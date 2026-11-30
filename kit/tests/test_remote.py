@@ -1477,5 +1477,44 @@ class BeforePush(TwoHosts):
         self.assertEqual((got["class"], got["step"], got["reason"]), ("infra", "before_push", "before push: sleep timed out"))
 
 
+    def test_a_check_that_cannot_run_is_a_failed_check_not_a_traceback(self):
+        import outcome
+        self.write_section(before_push=[["no-such-check-binary-pk"]])
+        before = self.mirror_refs()
+        result = self.gate()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertIn("before push: no-such-check-binary-pk exited 127", result.stderr)
+        self.assertEqual(self.mirror_refs(), before)
+        got = outcome.latest(self.root / ".git", TASK)
+        self.assertEqual((got["class"], got["step"], got["where"]), ("test", "before_push", "local"))
+
+    def test_a_branch_that_moves_during_the_checks_is_refused_before_the_push(self):
+        import outcome
+        mover = ("git -c user.name=t -c user.email=t@t commit -q --allow-empty -m moved")
+        self.write_section(before_push=[["sh", "-c", mover]])
+        before = self.mirror_refs()
+        result = self.gate()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(f"{BRANCH} moved during the checks; run again", result.stderr)
+        self.assertEqual(self.mirror_refs(), before)
+        got = outcome.latest(self.root / ".git", TASK)
+        self.assertEqual((got["class"], got["reason"]), ("refused", f"{BRANCH} moved during the checks; run again"))
+
+    def test_a_second_timeout_at_the_same_head_is_a_test_failure_exit_1(self):
+        import outcome
+        self.write_section(before_push=[["sleep", "30"]])
+        with mock.patch.dict(os.environ, self.env):
+            settings = remote._settings(self.root, quiet=True)
+        host = remote._on(settings, settings["hosts"][0])
+        head = sh(self.root, "git", "rev-parse", BRANCH).strip()
+        with mock.patch.object(remote, "BEFORE_PUSH_SECONDS", 1):
+            first = remote._before_push_stop(self.root, host, "big", TASK, head, head, self.wt, False)
+            second = remote._before_push_stop(self.root, host, "big", TASK, head, head, self.wt, False)
+        self.assertEqual((first, second), (75, 1))
+        got = outcome.latest(self.root / ".git", TASK)
+        self.assertEqual((got["class"], got["where"]), ("test", "local"))
+
+
 if __name__ == "__main__":
     unittest.main()

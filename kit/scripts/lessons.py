@@ -36,6 +36,7 @@ LESSON_FILE = "program/lessons.jsonl"
 CONFIDENCE = ("high", "medium", "low")
 SHOWN = 12
 CUE_MAX = 120
+LESSON_MAX = 400
 ANY = "*"
 _RULING = re.compile(r"R(\d+)")
 _FOLLOWUP = re.compile(r"F-(\d+)")
@@ -130,7 +131,7 @@ def add(root: Path, *, areas: list[str], roles: list[str], cue: str, lesson: str
     if confidence not in CONFIDENCE:
         raise KitError(f"confidence {confidence!r} is not one of {', '.join(CONFIDENCE)}")
     cue = _text(cue, "the cue", CUE_MAX)
-    lesson = _text(lesson, "the lesson")
+    lesson = _text(lesson, "the lesson", LESSON_MAX)
     proofs = [_check_evidence(root, item) for item in evidence if item.strip()]
     if not proofs:
         raise KitError("a lesson needs evidence: a ruling (R<n>), a follow-up (F-<n>) or a commit")
