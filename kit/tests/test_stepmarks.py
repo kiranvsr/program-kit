@@ -2,6 +2,7 @@
 import _paths  # noqa: F401  (must come first: puts kit/scripts/ on sys.path)
 from _slow import skip_unless_slow
 import json
+import shlex
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -212,6 +213,67 @@ class ResumeGateTests(HandbackBase):
     def first_failing_gate_without_count(self):
         rc, out = self.handback()
         self.assertEqual(rc, 1, out)
+
+    def move_main_during_the_gate(self):
+        """Patch the first prepare_tree_step so that it commits to main, between the trial merge and the steps."""
+        real, moved = gate.prepare_tree_step, []
+
+        def prepare(*args, **kwargs):
+            if not moved:
+                moved.append(True)
+                put(self.root, "elsewhere.txt", "main moved\n")
+                commit(self.root, "main moves while the gate runs")
+            return real(*args, **kwargs)
+
+        patcher = mock.patch.object(gate, "prepare_tree_step", prepare)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return patcher
+
+    def test_main_moving_during_the_gate_leaves_no_mark_for_the_new_main(self):
+        patcher = self.move_main_during_the_gate()
+        self.first_failing_gate()  # its build ran on the trial of the OLD main
+        patcher.stop()
+        self.flag.write_text("ok")
+        rc, out = self.handback()
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("step build: " + RESUMED, out)  # the build never ran on this main
+        self.assertIn("step build: ok", out)
+
+    def test_an_unstaged_edit_or_untracked_file_in_the_trial_blocks_a_build_resume(self):
+        self.first_failing_gate()
+        self.flag.write_text("ok")
+        real = gate.trial_merge
+
+        def dirty_trial(*args, **kwargs):
+            trial = real(*args, **kwargs)
+            put(trial, "calc.py", (trial / "calc.py").read_text() + "\n# edited\n")  # unstaged edit
+            return trial
+
+        with mock.patch.object(gate, "trial_merge", dirty_trial):
+            rc, out = self.handback()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("step build: ok", out)
+        self.assertNotIn("step build: " + RESUMED, out)
+
+    def test_a_staged_only_trial_does_resume_the_build(self):
+        self.first_failing_gate()
+        self.flag.write_text("ok")
+        rc, out = self.handback()
+        self.assertIn("step build: " + RESUMED, out)
+
+    def test_the_plan_line_says_when_it_reused_a_resumed_test(self):
+        test_cmd = [PY, "-c", f"open({str(self.counter)!r}, 'a').write('x\\n')"]
+        self.set_main(test=[test_cmd], evidence={"plan_reuse_test": True})
+        flag = f"import os, sys; sys.exit(0 if os.path.exists({str(self.flag)!r}) else 9)"
+        self.set_plan(f"# Plan\n\n## Exact Commands\n\n$ {shlex.join(test_cmd)}\n$ {PY} -c \"{flag}\"\n")
+        rc, out = self.handback()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("reused from the test step (exit 0)", out)
+        self.flag.write_text("ok")
+        rc, out = self.handback()
+        self.assertEqual(rc, 0, out)
+        self.assertRegex(out, r"reused from the test step \(exit 0, resumed from the run of \d{4}-\d\d-\d\dT[\d:]+Z\)")
 
     def test_pk_merge_removes_marks(self):
         self.first_failing_gate()

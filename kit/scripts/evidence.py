@@ -562,8 +562,10 @@ class Evidence(_MirrorCleanup):
         The gate's test step runs `checks.yaml`'s test commands in the task worktree at the head this run records,
         and hands their exit and full output to produce.py through PK_GATE_TEST_RESULTS. A command whose argv is
         byte-identical to one of them, run from the root (no `cwd`), is not run again: its row is built from that
-        output as `run_command` would build it, and carries `from_gate_step: "test"` (and, from 0.8.0, `gate_step_resumed_at` when the gate took the step from an
-        earlier run of the same tree). Without the variable (a run outside the gate), with a file for another root or head, or for any other command, this is `run_command`.
+        output as `run_command` would build it, and carries `from_gate_step: "test"` (and, from 0.8.0,
+        `gate_step_resumed_at` when the gate took the step from an earlier run of the same tree). Without the
+        variable (a run outside the gate), with a file for another root or head, or for any other command, this is
+        `run_command`.
         """
         argv = _argv(argv, "command")
         found = gate_test_output(self.root, self.head, argv, with_resumed=True)

@@ -7,9 +7,11 @@ does not run that step again; it prints that it passed earlier. A mark is the fi
 
     <git common dir>/pk-logs/<ID>/steps/<key>.json      {key, step, at, where, entries}
 
-and its `<key>` is the sha256 of the step, its commands (argv and expected exit) and the tree's identity: the task
-worktree's head, main's head, the hash of main's `program/checks.yaml` and the kit's version at the head. Any change
-of those, a dirty tree or a changed command gives another key, so an old mark is never read for a different tree.
+and its `<key>` is the sha256 of the step, its commands (argv and expected exit) and the tree's identity: the head merged,
+the main it was merged into (both read from the trial merge), the hash of main's `program/checks.yaml` and the kit's
+version at the head (build and compile_check add the trial's tree object). Ignored files and the environment or tool
+versions are not in the key. Any change of
+those, a dirty tree or a changed command gives another key, so an old mark is never read for a different tree.
 `pk merge` removes the folder with the task's other kept logs (`keptlogs.remove`).
 """
 from __future__ import annotations
@@ -23,6 +25,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import keptlogs
+from common import KitError
 
 RESUMABLE = ("build", "compile_check", "test", "scan", "extra_gate")
 DIR = "steps"
@@ -30,7 +33,7 @@ _KEY = re.compile(r"[0-9a-f]{64}\Z")
 
 
 def _git(cwd: Path, *argv: str) -> str | None:
-    """The stdout of `git <argv>` in `cwd`, or None when it failed."""
+    """The stdout of `git <argv>` in `cwd`, or None when it failed (or could not run)."""
     try:
         done = subprocess.run(["git", *argv], cwd=str(cwd), capture_output=True, timeout=120)
     except (OSError, subprocess.SubprocessError):
@@ -38,15 +41,39 @@ def _git(cwd: Path, *argv: str) -> str | None:
     return done.stdout.decode("utf-8", "replace") if done.returncode == 0 else None
 
 
-def tree_identity(root: Path, wt: Path) -> dict:
+def head(path: Path) -> str:
+    """`path`'s HEAD commit, or an empty text."""
+    return (_git(path, "rev-parse", "HEAD") or "").strip()
+
+
+def tree_identity(root: Path, wt: Path, trial: Path | None = None) -> dict | None:
     """{head, main, checks, kit}: the worktree's head, main's head, the sha256 of main's `program/checks.yaml` and the
-    text of `kit/VERSION` at the head (empty text for one that is missing)."""
-    checks = subprocess.run(["git", "show", "main:program/checks.yaml"], cwd=str(root), capture_output=True,
-                            timeout=120)
-    return {"head": (_git(wt, "rev-parse", "HEAD") or "").strip(),
-            "main": (_git(root, "rev-parse", "refs/heads/main") or "").strip(),
-            "checks": hashlib.sha256(checks.stdout).hexdigest(),
+    text of `kit/VERSION` at the head (empty text for one that is missing).
+
+    With `trial` (the trial merge the steps run on) main is the trial's HEAD and head its MERGE_HEAD, so the identity
+    names what was merged and not what the refs say later; the worktree's HEAD must still be that head, else None
+    (no identity, no resume). Without it main is `refs/heads/main`. A git failure raises KitError."""
+    main = (_git(trial, "rev-parse", "HEAD") or "").strip() if trial else None
+    if trial:
+        merged = (_git(trial, "rev-parse", "-q", "--verify", "MERGE_HEAD") or "").strip()
+        if not main or not merged or merged != head(wt):
+            return None
+    else:
+        main = (_git(root, "rev-parse", "refs/heads/main") or "").strip()
+    try:
+        shown = subprocess.run(["git", "show", f"{main or 'refs/heads/main'}:program/checks.yaml"], cwd=str(root),
+                               capture_output=True, timeout=120)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise KitError(f"cannot read program/checks.yaml of main: {exc}") from None
+    if shown.returncode != 0:
+        raise KitError("cannot read program/checks.yaml of main: " + shown.stderr.decode("utf-8", "replace").strip())
+    return {"head": head(wt), "main": main, "checks": hashlib.sha256(shown.stdout).hexdigest(),
             "kit": (_git(wt, "show", "HEAD:kit/VERSION") or "").strip()}
+
+
+def trial_tree(trial: Path) -> str:
+    """The tree object of the trial merge's index (`git write-tree`), or an empty text when it has none."""
+    return (_git(trial, "write-tree") or "").strip()
 
 
 def is_clean(path: Path, staged_ok: bool = False) -> bool:
@@ -64,7 +91,7 @@ def key(step: str, commands: list[tuple[list[str], int]], tree: dict) -> str:
     return hashlib.sha256(json.dumps([step, commands, tree], sort_keys=True).encode("utf-8")).hexdigest()
 
 
-def save(common: Path, task_id: str, key: str, step: str, entries: list[dict], where: str) -> Path:
+def save(common: Path, task_id: str, key: str, step: str, entries: list[dict], where: str = "local") -> Path:
     """Write the mark atomically (a temp file, then `os.replace`) and return its path."""
     folder = keptlogs.folder(common, task_id) / DIR
     folder.mkdir(parents=True, exist_ok=True)

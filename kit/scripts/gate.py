@@ -770,7 +770,8 @@ def _step_lines(step: str, commands: list[tuple[list[str], int]], cwd: Path, env
         found = next((item for item in recorded or () if item["argv"] == list(argv)), None)
         if found is not None:
             code, output = found["exit"], found["output"]
-            lines.append(f"step {step}: {' '.join(argv)} reused from the test step ({exit_text(code)})")
+            said = f", resumed from the run of {found['resumed_at']}" if found.get("resumed_at") else ""  # 0.8.0, KF-80
+            lines.append(f"step {step}: {' '.join(argv)} reused from the test step ({exit_text(code)}{said})")
         else:
             started = time.monotonic()
             with tracking(f"gate step {step}"):  # 0.6.2, KF-60: pk sweep finds a step a killed gate left
@@ -793,7 +794,7 @@ _RESUME: dict | None = None  # 0.8.0, KF-80: {task, tree, common, wt} while a ha
 
 
 def _marked_step(step: str, commands: list[tuple[list[str], int]], cwd: Path, *, task_id: str, tree: dict,
-                 sink: list | None = None, timeout: int = STEP_TIMEOUT) -> tuple[bool, list[str]]:
+                 sink: list | None = None, timeout: int = STEP_TIMEOUT, where: str = "local") -> tuple[bool, list[str]]:
     """`_step_lines`, except that a step with a mark (`stepmarks`) is not run again (0.8.0, KF-80).
 
     Used only with `gate_runs.resume_passed_steps`, for a step in `stepmarks.RESUMABLE`, when `cwd` and the task
@@ -805,6 +806,7 @@ def _marked_step(step: str, commands: list[tuple[list[str], int]], cwd: Path, *,
     state = _RESUME
     if state is None or step not in stepmarks.RESUMABLE or not commands:
         return _step_lines(step, commands, cwd, sink=sink, timeout=timeout)
+
     def clean() -> bool:  # the trial merge is the staged result of a merge: only its working files must be clean
         return stepmarks.is_clean(cwd, staged_ok=Path(cwd) != Path(state["wt"])) and stepmarks.is_clean(state["wt"])
 
@@ -820,9 +822,9 @@ def _marked_step(step: str, commands: list[tuple[list[str], int]], cwd: Path, *,
     passed, lines = _step_lines(step, commands, cwd, sink=mine, timeout=timeout)
     if sink is not None:
         sink.extend(mine)
-    if passed and before and clean():
+    if passed and before and clean() and stepmarks.head(state["wt"]) == tree["head"]:  # not after the branch moved
         try:
-            stepmarks.save(state["common"], task_id, label, step, mine if step == "test" else [], "local")
+            stepmarks.save(state["common"], task_id, label, step, mine if step == "test" else [], where)
         except (OSError, ValueError):
             pass  # a mark that cannot be written only costs the next run its saving
     return passed, lines
@@ -860,10 +862,14 @@ def exit_text(code: int) -> str:
 def _run_commands(step: str, commands: list[tuple[list[str], int]], cwd: Path, env: dict | None = None,
                   sink: list | None = None, timeout: int = STEP_TIMEOUT, recorded: list | None = None) -> bool:
     """Run (argv, expected exit) pairs in order; print the first failure and return False."""
-    passed, lines = _step_lines(step, commands, cwd, env, sink, timeout, recorded)
-    for line in lines:
+    return _print_result(_step_lines(step, commands, cwd, env, sink, timeout, recorded))
+
+
+def _print_result(result: tuple[bool, list[str]]) -> bool:
+    """Print the lines of a (passed, lines) step result and return whether it passed."""
+    for line in result[1]:
         _out(line)
-    return passed
+    return result[0]
 
 
 PARALLEL_STEPS = ("test", "scan", "extra_gate")  # the steps `parallel_steps` runs together, and the print order
@@ -883,7 +889,7 @@ def _run_parallel(checks: dict, cwd: Path, steps: tuple[str, ...] = PARALLEL_STE
     def work(step: str) -> None:
         _LOCAL.failure = None
         try:
-            results[step] = _late_step(step, checks, cwd, sink if step == "test" else None)
+            results[step] = _gate_step(step, checks, cwd, sink if step == "test" else None)
         except BaseException as exc:  # re-raised in the calling thread, in step order
             results[step] = exc
         failures[step] = _LOCAL.failure
@@ -917,24 +923,20 @@ def _run_late_steps(checks: dict, cwd: Path, skip: tuple[str, ...] = (), sink: l
     if checks["parallel_steps"]:
         return _run_parallel(checks, cwd, steps, sink)
     if _RESUME is not None:
-        return all(_print_step(_late_step(step, checks, cwd, sink if step == "test" else None)) for step in steps)
+        return all(_print_result(_gate_step(step, checks, cwd, sink if step == "test" else None)) for step in steps)
     return all(_run_commands(step, _commands(checks[step]), cwd, sink=sink if step == "test" else None,
                              timeout=step_limit(checks, step)) for step in steps)
 
 
-def _late_step(step: str, checks: dict, cwd: Path, sink: list | None) -> tuple[bool, list[str]]:
-    """One of test, scan, extra_gate as (passed, lines): through `_marked_step` while a gate resumes (KF-80)."""
+def _gate_step(step: str, checks: dict, cwd: Path, sink: list | None,
+               tree: str = "tree") -> tuple[bool, list[str]]:
+    """One of build, compile_check, test, scan, extra_gate as (passed, lines): through `_marked_step` while a gate
+    resumes (KF-80), with the identity `_RESUME[tree]` (build and compile_check use `build_tree`)."""
     commands, timeout = _commands(checks[step]), step_limit(checks, step)
     if _RESUME is None:
         return _step_lines(step, commands, cwd, sink=sink, timeout=timeout)
-    return _marked_step(step, commands, cwd, task_id=_RESUME["task"], tree=_RESUME["tree"], sink=sink,
+    return _marked_step(step, commands, cwd, task_id=_RESUME["task"], tree=_RESUME[tree], sink=sink,
                         timeout=timeout)
-
-
-def _print_step(result: tuple[bool, list[str]]) -> bool:
-    for line in result[1]:
-        _out(line)
-    return result[0]
 
 
 def _commands(argvs: list[list[str]]) -> list[tuple[list[str], int]]:
@@ -1549,12 +1551,17 @@ def plant_estimate(wt: Path, task_id: str, workers: int | None = None, limit: in
 
 def _run_steps(checks: dict, task_id: str, wt: Path, trial: Path, authoritative: bytes, meta: dict,
                no_reuse: bool = False, e2e: list[str] | None = None, no_resume: bool = False,
-               root: Path | None = None) -> int:
+               root: Path | None = None, sha: str | None = None) -> int:
     global _RESUME
     resume = checks["gate_runs"]["resume_passed_steps"] and not no_resume and meta["tier"] != "light"
-    if resume:  # 0.8.0, KF-80: the tree's identity is read once per gate
-        _RESUME = {"task": task_id, "wt": wt, "tree": stepmarks.tree_identity(root or wt, wt),
-                   "common": Path(git(wt, "rev-parse", "--path-format=absolute", "--git-common-dir"))}
+    if resume:  # 0.8.0, KF-80: the identity of the tree the steps run on, read once from the trial merge itself
+        tree = stepmarks.tree_identity(root or wt, wt, trial)
+        if tree is not None and sha is not None and tree["head"] != sha:
+            tree = None  # the branch moved since the gate began: nothing is resumed or marked
+        if tree is not None:
+            _RESUME = {"task": task_id, "wt": wt, "tree": tree,
+                       "build_tree": {**tree, "trial": stepmarks.trial_tree(trial)},
+                       "common": Path(git(wt, "rev-parse", "--path-format=absolute", "--git-common-dir"))}
     try:
         return _run_steps_resuming(checks, task_id, wt, trial, authoritative, meta, no_reuse, e2e)
     finally:
@@ -1578,7 +1585,7 @@ def _run_steps_resuming(checks: dict, task_id: str, wt: Path, trial: Path, autho
             _out(warning)
     for step in ("build", "compile_check"):
         if _RESUME is not None:
-            ok = _print_step(_late_step(step, checks, trial, None))
+            ok = _print_result(_gate_step(step, checks, trial, None, "build_tree"))
         else:
             ok = _run_commands(step, _commands(checks[step]), trial, timeout=step_limit(checks, step))
         if not ok:
@@ -1817,7 +1824,7 @@ def _handback(root: Path, task_id: str, branch: str, worktree, no_reuse: bool, n
             # 0.7.7 (KF-78): and the task worktree, where test, scan, extra_gate, e2e, plan and evidence run
             or (0 if prepare_tree_step(root, checks, wt, "worktree", sha) else 1)
             or (0 if ext_check_step(root, checks, branch, trial) else 1)
-            or _run_steps(checks, task_id, wt, trial, authoritative, meta, no_reuse, e2e, no_resume, root)
+            or _run_steps(checks, task_id, wt, trial, authoritative, meta, no_reuse, e2e, no_resume, root, sha)
             or ext_steps("handback", root, checks, task_id, branch, sha, wt, worktree=wt, trial=trial)))
     if code:
         return code
