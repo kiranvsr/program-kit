@@ -390,9 +390,11 @@ READING = {
     "Spec QA": lambda: rules_bytes((1, 2)) + size("briefs/spec_qa.md", "templates/COMMON.md"),
 }
 # What the same roles had to read in 0.2.0: three rule files (14.1 KB) and, for the controller, all four briefs,
-# the start and execute playbooks and the hand-off playbook. The 0.3.0 sets must stay under these.
-READING_0_2_KB = {"Controller or successor": 54.7, "Implementer, full or standard tier": 19.6,
+# the start and execute playbooks and the hand-off playbook. The 0.3.0 sets must stay under these, except as noted.
+READING_0_2_KB = {"Controller or successor": 55.7, "Implementer, full or standard tier": 19.6,
                   "Implementer, light tier": 19.6, "QA": 20.5, "Spec QA": 17.9}
+# The controller's ceiling is 55.7, not the 54.7 of 0.2.0: 0.8.0 raised it by 1 KB for the lessons register, the gate
+# outcome classes and blind spec QA, which the controller reads in its brief and the execute playbook.
 # QA's ceiling is 20.5, not the 20.0 of 0.2.0: working rule W12 added a paragraph to part 2, which QA reads.
 
 

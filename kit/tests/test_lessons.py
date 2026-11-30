@@ -86,14 +86,46 @@ class AddTests(LessonBase):
         self.assertNotIn("L-0001", self.cli("lessons", "lesson", "list")[1])
 
 
+class RefusalTests(LessonBase):
+    def test_for_refuses_an_unknown_role(self):
+        self.add(areas=["*"])
+        code, out, err = self.cli("lessons", "lesson", "for", TID, "--role", "wizard")
+        self.assertEqual(code, 1)
+        self.assertIn("role 'wizard'", err)
+
+    def test_malformed_record_names_its_line(self):
+        self.add()
+        with open(self.root / lessons.LESSON_FILE, "a") as handle:
+            handle.write(json.dumps({"id": "L-0002", "cue": "x"}) + "\n")
+        with self.assertRaisesRegex(KitError, r"lessons.jsonl line 2: .*areas"):
+            lessons.active(self.root)
+
+    def test_lens_role_is_refused(self):
+        with self.assertRaisesRegex(KitError, "lens"):
+            self.add(roles=["lens"])
+
+    def test_invalid_confidence_is_refused(self):
+        with self.assertRaisesRegex(KitError, "confidence 'certain'"):
+            self.add(confidence="certain")
+        self.assertFalse((self.root / lessons.LESSON_FILE).exists())
+
+
 class ForTests(LessonBase):
+    def test_directory_area_matches_only_at_a_slash_boundary(self):
+        item = self.add(areas=["kit/scripts"])
+        self.assertEqual(lessons.matching([item], ["kit/scripts/x.py"], "implementer"), [item])
+        self.assertEqual(lessons.matching([item], ["kit/scripts"], "implementer"), [item])
+        self.assertEqual(lessons.matching([item], ["kit/scriptsx/y.py"], "implementer"), [])
+        exact = self.add(areas=["kit/scripts/gate.py"])
+        self.assertEqual(lessons.matching([exact], ["kit/scripts/gate.py"], "implementer"), [exact])
+
     def test_for_matches_area_prefix_from_spec_scope_in(self):
         self.spec(SPEC)
         self.assertEqual(lessons.task_paths(self.root, TID),
                          ["kit/scripts/gate.py", "docs/x.md", "kit/tests/test_gate.py"])
         self.add(cue="hit")
         self.add(areas=["kit/other/"], cue="miss")
-        self.add(areas=["kit/tests/test_"], cue="placed")
+        self.add(areas=["kit/tests/"], cue="placed")
         code, out, _ = self.cli("lessons", "lesson", "for", TID, "--role", "implementer")
         self.assertEqual(code, 0)
         self.assertIn("L-0001 [medium] hit: do it (evidence: R1)", out)
@@ -102,7 +134,7 @@ class ForTests(LessonBase):
 
     def test_for_uses_fast_brief_scope(self):
         self.spec(BRIEF, "BRIEF.md")
-        self.add(areas=["kit/scripts/land"], cue="hit")
+        self.add(areas=["kit/scripts/land.py"], cue="hit")
         self.add(areas=["kit/other/"], cue="miss")
         out = self.cli("lessons", "lesson", "for", TID, "--role", "implementer")[1]
         self.assertIn("hit", out)

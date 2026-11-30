@@ -11,12 +11,13 @@ retirement names it. Every lesson cites evidence that exists in this repository:
     pk lesson list [--all]
     pk lesson for <ID> --role R [--paths P,...]
 
-An area is a path prefix (`kit/scripts/`) or `*` for every task; a role is one of `cost.ROLES` or `*`. `for` prints
+An area is a path or directory (`kit/scripts` or `kit/scripts/`, matched at a `/` boundary) or `*` for every task; a role is one of `cost.ROLES` or `*`. `for` prints
 the active lessons whose area matches a path of the task and whose roles name the role, newest first, at most SHOWN.
 A task's paths are the backticked paths of its SPEC's `## Scope In` and `## Module Placement`, else its fast-path
 BRIEF's `## Scope`; a task with none gets only the `*` lessons.
 
-Standard library only; the file is rewritten through a temp file and os.replace, never in place.
+The controller is the only writer: every add or retire rewrites the whole file through a temp file and os.replace,
+never in place, so two writers at once could lose a line. Standard library only.
 """
 from __future__ import annotations
 
@@ -39,6 +40,8 @@ ANY = "*"
 _RULING = re.compile(r"R(\d+)")
 _FOLLOWUP = re.compile(r"F-(\d+)")
 _COMMIT = re.compile(r"[0-9a-f]{7,40}")
+_LESSON_KEYS = ("id", "roles", "areas", "cue", "lesson", "confidence", "evidence")
+_RETIRE_KEYS = ("retire", "ruling")
 _LESSON_ID = re.compile(r"L-\d{4,}")
 
 
@@ -56,6 +59,10 @@ def _lines(root: Path) -> list[dict]:
             raise KitError(f"{LESSON_FILE} line {number}: not JSON: {exc}") from exc
         if not isinstance(record, dict) or not ("id" in record or "retire" in record):
             raise KitError(f"{LESSON_FILE} line {number}: not a lesson or a retirement")
+        keys = _RETIRE_KEYS if "retire" in record else _LESSON_KEYS
+        missing = [key for key in keys if key not in record]
+        if missing:
+            raise KitError(f"{LESSON_FILE} line {number}: missing {', '.join(missing)}")
         found.append(record)
     return found
 
@@ -93,12 +100,19 @@ def _check_evidence(root: Path, item: str) -> str:
     raise KitError(f"evidence {item}: not a ruling, follow-up or commit of this repository")
 
 
+def _role(value: str, lens_ok: bool = True) -> str:
+    role = value.strip() if value.strip() == ANY else cost.canonical_role(value)
+    if role != ANY and role not in cost.ROLES:
+        raise KitError(f"role {value!r} is not one of {', '.join(cost.ROLES)} (or {ANY})")
+    if role == "lens" and not lens_ok:
+        raise KitError("role lens: a lens reviewer's dispatch carries no Lessons:, so a lesson for it is never read")
+    return role
+
+
 def _roles(values: list[str]) -> list[str]:
     found = []
     for value in values:
-        role = value.strip() if value.strip() == ANY else cost.canonical_role(value)
-        if role != ANY and role not in cost.ROLES:
-            raise KitError(f"role {value!r} is not one of {', '.join(cost.ROLES)} (or {ANY})")
+        role = _role(value, lens_ok=False)
         if role not in found:
             found.append(role)
     return found
@@ -177,12 +191,18 @@ def task_paths(root: Path, task_id: str) -> list[str]:
     return []
 
 
+def _under(path: str, area: str) -> bool:
+    """`path` is the area itself or below it: a directory area matches only at a `/` boundary."""
+    area = area.rstrip("/")
+    return path == area or path.startswith(area + "/")
+
+
 def matching(lessons: list[dict], paths: list[str], role: str) -> list[dict]:
     """The lessons for a task touching `paths`, read by `role`: an area is `*` or a prefix of a path."""
     role = cost.canonical_role(role)
     return [item for item in lessons
             if (ANY in item["roles"] or role in item["roles"])
-            and any(area == ANY or any(path.startswith(area) for path in paths) for area in item["areas"])]
+            and any(area == ANY or any(_under(path, area) for path in paths) for area in item["areas"])]
 
 
 def _line(item: dict) -> str:
@@ -215,6 +235,7 @@ def cmd_lesson(args: argparse.Namespace) -> int:
         if not shown:
             print("no lessons")
     elif action == "for":
+        _role(args.role)
         paths = list(dict.fromkeys(task_paths(root, args.task) + _split(args.paths)))
         found = matching(active(root), paths, args.role)
         for item in found[:SHOWN]:
@@ -231,7 +252,7 @@ def cmd_lesson(args: argparse.Namespace) -> int:
 def _configure(parser: argparse.ArgumentParser) -> None:
     actions = parser.add_subparsers(dest="lesson_action", metavar="action", parser_class=type(parser))
     adder = actions.add_parser("add", help="append an evidence-backed lesson to program/lessons.jsonl")
-    adder.add_argument("--area", required=True, help="path prefix, or * for every task (comma-separated)")
+    adder.add_argument("--area", required=True, help="a path or directory, or * for every task (comma-separated)")
     adder.add_argument("--role", required=True, help="the roles that should read it (comma-separated, or *)")
     adder.add_argument("--cue", required=True, help=f"one line, at most {CUE_MAX} characters: when it applies")
     adder.add_argument("--lesson", required=True, help="one line: what to do or avoid")
