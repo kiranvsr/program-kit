@@ -1230,6 +1230,18 @@ class MergeCheckTests(HandbackBase):
         self.assertTrue(all(where.startswith("pk-trial-") for _, where in ran), ran)
         self.assertEqual(len({where for _, where in ran}), 1)
 
+    def test_merge_check_tests_a_tree_whose_head_holds_the_branch(self):
+        # a check that reads git (the branch's commit is in HEAD, HEAD's files are the tree's) passes here as it
+        # passes in the task worktree at the hand-back gate
+        tip = sh(self.root, "git", "rev-parse", BRANCH).strip()
+        script = ("import subprocess, sys; sys.exit(subprocess.call(['git', 'merge-base', '--is-ancestor', %r, 'HEAD'])"
+                  " or subprocess.call(['git', 'diff', '--quiet', 'HEAD']))") % tip
+        self.write_checks(test=[[PY, "-c", script]])
+        commit(self.root, "a test that reads git")
+        rc, out = self.merge_check()
+        self.assertEqual(rc, 0, out)
+        self.assert_no_trial_left()
+
     def test_merge_check_refuses_a_branch_that_rewrote_its_spec_or_plan(self):
         for name, label in (("SPEC.md", "spec"), ("PLAN.md", "plan")):
             with self.subTest(name=name):
@@ -1452,14 +1464,17 @@ class FixedMainTests(HandbackBase):
 
 @skip_unless_slow()
 class TrialMergeTests(HandbackBase):
-    def test_trial_merge_leaves_merge_uncommitted_and_main_untouched(self):
+    def test_trial_merge_commits_the_merge_and_leaves_main_untouched(self):
         head_before = sh(self.root, "git", "rev-parse", "main").strip()
+        tip = sh(self.root, "git", "rev-parse", BRANCH).strip()
         trial = gate.trial_merge(self.root, BRANCH)
         try:
             self.assertTrue(trial.name.startswith("pk-trial-"))
             self.assertIn("mul", (trial / "calc.py").read_text())
-            self.assertEqual(sh(trial, "git", "rev-parse", "HEAD").strip(), head_before)
-            self.assertTrue((Path(sh(trial, "git", "rev-parse", "--git-dir").strip()) / "MERGE_HEAD").exists())
+            # HEAD is the merge itself, as the merged main will be: main first, then the branch
+            self.assertEqual(sh(trial, "git", "rev-parse", "HEAD^1", "HEAD^2").split(), [head_before, tip])
+            self.assertFalse((Path(sh(trial, "git", "rev-parse", "--git-dir").strip()) / "MERGE_HEAD").exists())
+            self.assertEqual(sh(trial, "git", "status", "--porcelain").strip(), "")
         finally:
             sh(self.root, "git", "worktree", "remove", "--force", str(trial))
         self.assertEqual(sh(self.root, "git", "rev-parse", "main").strip(), head_before)

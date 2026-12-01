@@ -484,10 +484,32 @@ def _remove_trial(root: Path, trial: Path) -> str | None:
     return None
 
 
-def trial_merge(root, branch: str, main: str = MAIN, resolved: list | None = None) -> Path:
-    """Merge `branch` into a temporary detached worktree of `main` without committing; return its path.
+def _commit_trial(trial: Path, branch: str) -> Path:
+    """Commit the merge in progress in `trial` (none when the branch was already in main) and return `trial`.
 
-    The caller removes the worktree. A conflict the kit resolves itself (`conflicts`, 0.6.0: the task's own status
+    A fixed identity, no signing and no hooks: the commit must not depend on the user's or the lane's git settings,
+    and it never leaves the temporary worktree."""
+    said = run_argv(["git", "-C", str(trial), "rev-parse", "-q", "--verify", "MERGE_HEAD"], trial)
+    if said[0] != 0:
+        return trial
+    code, output = run_argv(["git", "-C", str(trial), "-c", "user.name=program-kit",
+                             "-c", "user.email=program-kit@localhost", "-c", "commit.gpgsign=false",
+                             "-c", "core.hooksPath=/dev/null", "commit", "--no-verify", "-q",
+                             "-m", f"trial merge of {branch} (temporary)"], trial)
+    if code != 0:
+        lines = [ln.strip() for ln in output.splitlines() if ln.strip()]
+        raise KitError(f"cannot commit the trial merge of {_show(branch)}: "
+                       f"{_show(lines[-1]) if lines else f'exit {code}'}")
+    return trial
+
+
+def trial_merge(root, branch: str, main: str = MAIN, resolved: list | None = None) -> Path:
+    """Merge `branch` into a temporary detached worktree of `main` and commit the merge there; return its path.
+
+    The merge is committed (0.8.1) so the trial is what the merged main will be: HEAD is the merge, with main and the
+    branch as its parents, and the tree is clean. A check that reads git (is the task's commit in HEAD, do the files
+    match HEAD) then sees in the merge check what it saw in the task worktree at the hand-back gate. The commit lives
+    only in the temporary worktree; no branch or ref points at it. The caller removes the worktree. A conflict the kit resolves itself (`conflicts`, 0.6.0: the task's own status
     file takes the branch's record, KF-37; a file of `merge.union_files` merges as a line union, KF-38) is resolved
     as `pk merge` resolves it, so the gates judge the tree the merge makes; each is said in a line, appended to `resolved` or else printed. Any other conflict aborts the
     merge, removes the worktree and raises KitError listing the conflicted paths. The main checkout is never touched.
@@ -506,7 +528,7 @@ def trial_merge(root, branch: str, main: str = MAIN, resolved: list | None = Non
         code, output = run_argv(["git", "-C", str(trial), "merge", "--no-commit", "--no-ff",
                                  f"refs/heads/{branch}"], trial)
         if code == 0:
-            return trial
+            return _commit_trial(trial, branch)
         lines, conflicted = conflicts.resolve_index(trial, branch, conflicts.task_of(branch), ref=main)
         if lines and not conflicted:
             if resolved is None:
@@ -514,7 +536,7 @@ def trial_merge(root, branch: str, main: str = MAIN, resolved: list | None = Non
                     _out(line)
             else:
                 resolved.extend(lines)
-            return trial
+            return _commit_trial(trial, branch)
         if not conflicted:
             try:
                 conflicted = _git_fields(trial, "diff", "--name-only", "-z", "--diff-filter=U")

@@ -59,12 +59,14 @@ def tree_identity(root: Path, wt: Path, trial: Path | None = None) -> dict | Non
     """The tree's identity {head, main, checks, kit}: the head merged, main's head, the sha256 of main's
     `program/checks.yaml` and the text of `kit/VERSION` at the head (empty text for one that is missing).
 
-    With `trial` (the trial merge the steps run on) main is the trial's HEAD and head its MERGE_HEAD, so the identity
-    names what was merged and not what the refs say later; the worktree's HEAD must still be that head, else None
-    (no identity, no resume). Without it main is `refs/heads/main`. A git failure raises KitError."""
-    main = (_git(trial, "rev-parse", "HEAD") or "").strip() if trial else None
+    With `trial` (the trial merge the steps run on, committed from 0.8.1) main is the merge's first parent and head
+    its second, so the identity names what was merged and not what the refs say later; the trial must be a merge and
+    the worktree's HEAD must still be that head, else None (no identity, no resume). Without it main is
+    `refs/heads/main`. A git failure raises KitError."""
+    main = None
     if trial:
-        merged = (_git(trial, "rev-parse", "-q", "--verify", "MERGE_HEAD") or "").strip()
+        parents = (_git(trial, "rev-parse", "HEAD^1", "HEAD^2") or "").split()
+        main, merged = parents if len(parents) == 2 else ("", "")
         if not main or not merged or merged != head(wt):
             return None
     else:
