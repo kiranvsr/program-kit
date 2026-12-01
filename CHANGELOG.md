@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.8.1
+
+A fix for projects whose checks read git history, for example a check that a file still matches the version a recorded build was made from.
+
+- **The merge check now tests exactly what the merge will be.** Before, it merged the task into a temporary copy of main but left the merge uncommitted, so git still pointed at main. A check that compared files with the latest commit, or looked for the task's commits in history, passed at the hand-back gate and then failed at merge time, after review had already been done. The temporary merge is now committed, so both gates see the same thing.
+- **What it means for you:** a task that passes the hand-back gate no longer fails the merge check for this reason. The temporary commit stays inside the temporary copy and is removed with it; no branch ever points at it. Gate steps that resume from an earlier run still recognise the same code.
+
+### Upgrading from 0.8.0
+
+`sh install.sh /path/to/your-repo --upgrade`. Nothing in `program/` has to change.
+
 ## 0.8.0
 
 This release is about wasting less: fewer re-runs, fewer wrong fixes, less time waiting on gates. The gate now says *why* it failed, skips work it has already done, and catches cheap problems before an expensive run starts. Agents get the lessons and risks they need up front, so less work comes back from review.
