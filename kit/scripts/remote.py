@@ -6,6 +6,7 @@
     pk remote gate <ID> [--lane L|auto] [--host VAR] [--size S|any] [--force-main] [--preflight | --no-preflight]
                    [--dry-run]
                    [-- extra pk gate handback args]
+    pk remote gate --train <ID> <ID> ... [the same options] [-- extra pk gate train args]
     pk remote plants <ID> (--rows ID,... | --all-pending) [--chunk-seconds N [--per-row-seconds S]
                      [--chunk K/M | --plan]] [--rejudge] [--lane L|auto] [--host VAR] [--size S|any] [--force-main]
                      [--preflight | --no-preflight] [--dry-run]
@@ -112,6 +113,7 @@ import tarfile
 import time
 from pathlib import Path, PurePosixPath
 
+import conflicts
 import evidence as evidence_module
 import ext as ext_module
 import gate
@@ -473,11 +475,17 @@ def _exports(settings: dict) -> list[str]:
 def _prepare_task(task_id: str, branch: str) -> list[str]:
     """Lines that reset the lane's main to the mirror's and check the task branch out in its lane worktree (files an
     earlier step left go first, so the checkout cannot trip on them)."""
+    return [*_reset_main_lines(), *_worktree_lines(task_id, branch)]
+
+
+def _reset_main_lines() -> list[str]:
+    return ["git fetch -q --prune origin", "git checkout -q -f -B main origin/main", "git reset -q --hard origin/main"]
+
+
+def _worktree_lines(task_id: str, branch: str) -> list[str]:
+    """Lines that check the task branch out in its lane worktree, after the lane's main was reset."""
     w, b = _q(f".worktrees/{task_id.lower()}"), _q(branch)
     return [
-        "git fetch -q --prune origin",
-        "git checkout -q -f -B main origin/main",
-        "git reset -q --hard origin/main",
         f"if [ -e {w}/.git ]; then",
         f"  git -C {w} reset -q --hard && git -C {w} clean -fdq",
         f"  git -C {w} checkout -q -f -B {b} origin/{b} && git -C {w} reset -q --hard origin/{b}",
@@ -489,11 +497,11 @@ def _prepare_task(task_id: str, branch: str) -> list[str]:
 
 
 # Run with python3 from the lane root, under the lane's lock: remove every direct child of <lane root>/.worktrees but
-# `keep` (argv 1), never following a symbolic link (a link is unlinked; rmtree unlinks the links inside a tree), after
+# `keep` (argv 1, comma-separated names: a gate train keeps every member's, 0.9.0), never following a symbolic link (a link is unlinked; rmtree unlinks the links inside a tree), after
 # waiting at most `wait` seconds (argv 3) for each entry's copy-back mark in <git common dir>/pk-fetch (argv 2).
 _CLEAN = """\
 import os, shutil, sys, time
-keep, common, wait = sys.argv[1], sys.argv[2], float(sys.argv[3])
+keep, common, wait = set(sys.argv[1].split(",")), sys.argv[2], float(sys.argv[3])
 top = os.path.join(os.path.realpath(os.getcwd()), ".worktrees")
 if os.path.islink(top) or (os.path.lexists(top) and not os.path.isdir(top)):
     print("remote: .worktrees is not a plain directory here; no lane worktree removed", flush=True)
@@ -512,7 +520,7 @@ for name in sorted(os.listdir(top)) if os.path.isdir(top) else []:
         time.sleep(0.5)
     if os.path.lexists(mark):
         os.unlink(mark)
-    if name == keep and not link:
+    if name in keep and not link:
         continue
     if link or not os.path.isdir(path):
         os.unlink(path)
@@ -1516,13 +1524,147 @@ def cmd_doctor(args) -> int:
     return 1 if bad else 0
 
 
+TRAIN_MODULE = "kit/scripts/trains.py"  # main's kit runs `pk gate train` when it has this (0.9.0)
+
+
+def _train_ids(first: str, extra: list[str]) -> tuple[list[str], list[str]]:
+    """(the train's task IDs, the rest): the IDs after the first run up to `--` or the first option."""
+    ids = [first]
+    while extra and extra[0] != "--" and not extra[0].startswith("-"):
+        ids.append(extra.pop(0))
+    return ids, extra
+
+
+def _train(root: Path, settings: dict, task_ids: list[str], pk_args: list[str], wanted: str, dry_run: bool,
+           host_var: str | None = None, size: str | None = None, force_main: bool = False,
+           preflight: bool | None = None, no_before_push: bool = False) -> int:
+    """`pk remote gate --train ID1 ID2 ...` (0.9.0): one `pk gate train` on one lane for every member.
+
+    Refused before anything is pushed: a member whose local worktree is not clean, a member that does not pass
+    `pk merge check` alone, members that do not merge in order (the train's tree is built here, then removed), main's
+    kit without `pk gate train`, and a failing `remote.before_push` check of any member. Then main and every member's
+    branch go to the chosen lane's mirror in one push; on the lane every member's worktree is prepared (and its
+    `setup` run) and `pk gate train` runs with main's kit. Each member's records and outcome come back into its own
+    worktree. A train that fails names each member's single-task `pk remote gate` re-gate."""
+    if len(task_ids) < 2 or len(set(task_ids)) != len(task_ids):
+        raise KitError("pk remote gate --train takes two or more distinct task IDs, in the order they will merge")
+    branches = [f"task/{task_id}" for task_id in task_ids]
+    for task_id, branch in zip(task_ids, branches):
+        gate._task_branch(task_id, branch)
+    wts = {task_id: None if dry_run else _task_checks(root, task_id, branch, "gate")
+           for task_id, branch in zip(task_ids, branches)}
+    problem = _local_paths_problem(pk_args, root)
+    if problem:
+        raise KitError(f"pk remote gate: {problem}")
+    main_sha = _sha(root, "refs/heads/main")
+    heads = {task_id: _sha(root, f"refs/heads/{branch}") for task_id, branch in zip(task_ids, branches)}
+    try:
+        git(root, "cat-file", "-e", f"{main_sha}:{TRAIN_MODULE}")
+    except KitError:
+        raise KitError("pk remote gate --train: refused before any push: main's kit has no gate trains (0.9.0 or "
+                       "later); merge the kit upgrade first, or gate each task alone") from None
+    for task_id, branch in zip(task_ids, branches):
+        _, _, remaining = conflicts.check(root, branch)
+        if remaining:
+            raise KitError(f"pk remote gate --train: refused before any push: {branch} does not pass pk merge check "
+                           f"alone: it conflicts with main in {', '.join(remaining)}")
+    try:
+        trial = gate.train_merge(root, branches, main_sha)
+    except KitError as exc:
+        raise KitError(f"pk remote gate --train: refused before any push: the members do not merge in order: "
+                       f"{exc}") from None
+    problem = gate._remove_trial(root, trial)
+    if problem:
+        raise KitError(problem)
+    refspecs = [_main_spec(force_main), *(f"+refs/heads/{branch}:refs/heads/{branch}" for branch in branches)]
+    names = [task_id.lower() for task_id in task_ids]
+    owner = f"remote-train-{task_ids[0]}"
+    settings, lane, plan = _target(settings, "gate", wanted, host_var, size, dry_run)
+    command = [*_prefix(settings, lane), "python3", PK_SCRIPT, "gate", "train", *task_ids, *pk_args]
+    stamp = keptlogs.stamp()
+    body = [*_clean_lines(settings, ",".join(names))]
+    for name in names:
+        body += _mark_lines(settings, name)
+    body += [*_reset_main_lines()]
+    for task_id, branch in zip(task_ids, branches):
+        body += _worktree_lines(task_id, branch)
+    body += _prune_lines()
+    for task_id, name in zip(task_ids, names):
+        body += [*_prepare_lines(f".worktrees/{name}", heads[task_id], PK_SCRIPT),
+                 *_setup_lines(settings, f".worktrees/{name}")]
+    body += [f"export {keptlogs.STAMP_ENV}={_q(stamp)}", "exec " + shlex.join(command)]
+    script = _lane_script(settings, lane, owner, main_sha, body, heads[task_ids[0]][:12])
+    kit_note = "kit on the lane: main's (a train runs with main's kit)"
+    if dry_run:
+        _dry(settings, f"train {' '.join(task_ids)}", plan, refspecs, command, script, kit_note)
+        return 0
+    first = task_ids[0]
+    stopped = _preflight_stop(root, settings, lane, "gate", first, heads[first], main_sha, preflight)
+    if stopped is not None:
+        return stopped
+    for task_id in task_ids:
+        stopped = _before_push_stop(root, settings, lane, task_id, heads[task_id], main_sha, wts[task_id],
+                                    no_before_push)
+        if stopped is not None:
+            _train_regates(task_ids)
+            return stopped
+    moved = [branch for task_id, branch in zip(task_ids, branches) if _sha(root, f"refs/heads/{branch}") != heads[task_id]]
+    if moved:
+        _say(f"{', '.join(moved)} moved during the checks; nothing was pushed: run again")
+        return 1
+    _push(root, settings, refspecs)
+    _say(f"train {' then '.join(task_ids)} on {_label(settings)}:{lane}: {shlex.join(command)}")
+    proc = _remote(settings, script)
+    if proc.returncode == SSH_FAILED:
+        for task_id in task_ids:
+            _unreachable(root, settings, lane, task_id, heads[task_id], main_sha)
+        return outcome.EXIT_RETRYABLE
+    lane_dir = f"{settings['base']}/{lane}"
+    back = set()
+    for task_id, name in zip(task_ids, names):
+        folder = f"{store.BASE}/{task_id}"
+        listing = (f"git ls-files -z -m -o --exclude-standard -- {_q(folder + '/results')} {_q(folder + '/plants')} "
+                   f"{_q(store.pointer_path(task_id))}")
+        written = _bring_records(wts[task_id], task_id,
+                                 _fetch_files(settings, f"{lane_dir}/.worktrees/{name}", listing, (lane_dir, name)),
+                                 ("results", "plants"), True)
+        for path in written:
+            _say(f"copied back {path}")
+        if any(path != store.pointer_path(task_id) for path in written):
+            back.add(task_id)
+        _lane_outcome(root, settings, lane, task_id, stamp)
+        if proc.returncode != 0:
+            _kept_digests(root, settings, lane, task_id, stamp)
+    if proc.returncode != 0:
+        _train_regates([task_id for task_id in task_ids if task_id not in back])
+    _say(f"exit {proc.returncode}; commit each member's copied evidence on its branch as after a local run")
+    return proc.returncode
+
+
+def _train_regates(task_ids: list[str]) -> None:
+    for task_id in task_ids:
+        _say(f"re-gate {task_id} alone: pk remote gate {task_id}")
+
+
 def cmd_gate(args) -> int:
     root = find_root()
     settings = _settings(root)
     found, extra = _take(list(args.rest), {"--lane": True, "--host": True, "--size": True, "--dry-run": False,
                                            "--force-main": False, "--preflight": False, "--no-preflight": False,
-                                           "--no-before-push": False})
+                                           "--no-before-push": False, "--train": False})
     task_id = args.task_id
+    if args.train or found.get("--train"):
+        ids, extra = _train_ids(task_id, extra)
+        more, extra = _take(extra, {"--lane": True, "--host": True, "--size": True, "--dry-run": False,
+                                    "--force-main": False, "--preflight": False, "--no-preflight": False,
+                                    "--no-before-push": False})
+        found.update(more)
+        return _train(root, settings, ids, extra, found.get("--lane", args.lane),
+                      bool(found.get("--dry-run") or args.dry_run), found.get("--host", args.host),
+                      found.get("--size", args.size), bool(found.get("--force-main") or args.force_main),
+                      _flag(bool(found.get("--preflight") or args.preflight),
+                            bool(found.get("--no-preflight") or args.no_preflight)),
+                      bool(found.get("--no-before-push") or args.no_before_push))
     gate._task_branch(task_id, f"task/{task_id}")
     return _step(root, settings, task_id, f"task/{task_id}", "gate", extra, found.get("--lane", args.lane),
                  bool(found.get("--dry-run") or args.dry_run), found.get("--host", args.host),
@@ -1826,6 +1968,10 @@ def configure(parser) -> None:
     step.add_argument("--dry-run", action="store_true", help=dry_help)
     step.add_argument("--no-before-push", action="store_true",
                       help="skip the checks of remote.before_push (they run locally before the push)")
+    step.add_argument("--train", action="store_true",
+                      help="a gate train (0.9.0): ID and the IDs after it, in merge order, in one pk gate train on "
+                           "one lane; refused before any push unless each passes pk merge check alone and all merge "
+                           "in order")
     step.add_argument("task_id", metavar="ID", help="a register task or an ad-hoc AH-<nnnn>, with its worktree")
     step.add_argument("rest", nargs=argparse.REMAINDER, metavar="-- args", help="passed to pk gate handback")
     chunk = actions.add_parser("plants", help="pk gate plants for the task on a lane; copies the new plants records "

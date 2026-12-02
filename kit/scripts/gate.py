@@ -103,7 +103,8 @@ ALL_KEYS = CHECK_KEYS + ("parallel_steps", "guarded_files", "tiers", "drift", "e
                          "step_timeout", "lock", "e2e", "secret_scan",  # 0.6.1: KF-50, KF-52, KF-53, KF-21 and KF-55
                          "processes",  # 0.6.2, KF-60: pk sweep and pk drift's D9 only
                          "gate_runs",  # 0.8.0, KF-79: the outcome classes (timeout_patterns)
-                         "cost")  # 0.8.0, KF-82: pk cost check only (check_since, expected)
+                         "cost",  # 0.8.0, KF-82: pk cost check only (check_since, expected)
+                         "test_scope")  # 0.9.0: the affected-only test step
 TIMED_STEPS = ("build", "compile_check", "test", "scan", "extra_gate", "plan", "e2e")  # step_timeout's steps (0.6.1)
 STEP_TIMEOUT_KEYS = ("default", *TIMED_STEPS, "scale")
 SCALE_KEYS = ("steps", "margin", "floor", "cap")
@@ -111,6 +112,11 @@ E2E_KEYS = ("command", "paths", "specs", "timeout")
 TIMES_FILE = "pk-step-seconds.json"  # in the git common dir: this machine's last measured step times (0.6.1)
 MERGE_KEYS = ("union_files",)  # the `merge` section (0.6.0)
 TIER_KEYS = ("full_paths", "light_paths", "light_ruling")
+SCOPE_KEYS = ("mode", "affected", "always", "package_paths", "full_when", "full_tiers", "merge_check")  # 0.9.0
+SCOPE_MODES = ("full", "affected")
+SCOPE_TIERS = ("full", "standard", "light")
+BASE_MARK, ALWAYS_MARK = "{base}", "{always}"  # test_scope.affected's placeholders (0.9.0)
+AFFECTED_TIMES = "test@affected"  # the step-times key of an affected test step, measured apart from the full suite
 # The kit's own gates and the programme's extensions (0.7.0): always full-tier.
 BUILTIN_FULL = ("kit/", "program/checks.yaml", "program/gates.yaml", *ext.PATHS)
 # Guarded whatever checks.yaml says (0.7.0): the extension declaration and code. A `Guarded edit:` line allows them.
@@ -282,6 +288,181 @@ def _parse_step_timeout(value) -> dict:
     return {"limits": limits, "scale": scale}
 
 
+def _paths_list(value, what: str, empty: bool = True) -> list[str]:
+    if value is None:
+        value = []
+    if not isinstance(value, list) or not all(isinstance(path, str) and path for path in value) or (
+            not empty and not value):
+        raise KitError(f"checks.yaml: {what} must be a{'' if empty else ' non-empty'} list of paths")
+    return [_norm_guard(path) for path in value]
+
+
+def _parse_test_scope(value) -> dict:
+    """`test_scope` (0.9.0) as {mode, affected, always, package_paths, full_when, full_tiers, merge_check}.
+
+    Absent (or `mode: full`, the default) the test step runs `test` as before. `mode: affected` runs `affected` (argv
+    lists, each with `{base}` in an element, which becomes the main commit the gate merged onto; an element that is
+    exactly `{always}` becomes the `always` items) when the change touches a path under `package_paths`, and nothing
+    when it touches none; a changed path under `full_when` (or the kit's own always-full paths), a task of a tier in
+    `full_tiers` (default: full) or an unknown base runs `test`. `merge_check: scoped` lets the merge check take the
+    same decision; by default (`full`) it runs `test`, as before.
+    """
+    configured = value is not None
+    if value is None:
+        value = {}
+    if not isinstance(value, dict):
+        raise KitError("checks.yaml: test_scope must be a mapping of " + ", ".join(SCOPE_KEYS))
+    unknown = sorted(str(key) for key in value if key not in SCOPE_KEYS)
+    if unknown:
+        raise KitError(f"checks.yaml: test_scope: unknown key {_show(', '.join(unknown))} "
+                       f"(expected {', '.join(SCOPE_KEYS)})")
+    mode = value.get("mode", "full")
+    if mode not in SCOPE_MODES:
+        raise KitError("checks.yaml: test_scope.mode must be full or affected")
+    always = value.get("always")
+    if always is None:
+        always = []
+    if not isinstance(always, list) or not all(isinstance(item, str) and item for item in always):
+        raise KitError("checks.yaml: test_scope.always must be a list of strings (the arguments `{always}` becomes)")
+    affected = _argv_lists(value.get("affected"), "test_scope.affected")
+    if mode == "affected" and not affected:
+        raise KitError("checks.yaml: test_scope.affected must list at least one argv list when mode is affected")
+    for argv in affected:
+        if not any(BASE_MARK in part for part in argv):
+            raise KitError(f"checks.yaml: every test_scope.affected command names {BASE_MARK}, the main commit "
+                           f"merged onto: {_show(' '.join(argv))}")
+        if always and ALWAYS_MARK not in argv:
+            raise KitError(f"checks.yaml: test_scope.always is set, so every test_scope.affected command has an "
+                           f"element {ALWAYS_MARK}: {_show(' '.join(argv))}")
+    tiers = value.get("full_tiers", ["full"])
+    if not isinstance(tiers, list) or not all(tier in SCOPE_TIERS for tier in tiers):
+        raise KitError("checks.yaml: test_scope.full_tiers must list tiers of " + ", ".join(SCOPE_TIERS))
+    merge = value.get("merge_check", "full")
+    if merge not in ("full", "scoped"):
+        raise KitError("checks.yaml: test_scope.merge_check must be full or scoped")
+    return {"mode": mode, "affected": affected, "always": list(always),
+            "package_paths": _paths_list(value.get("package_paths"), "test_scope.package_paths",
+                                         empty=mode != "affected"),
+            "full_when": _paths_list(value.get("full_when"), "test_scope.full_when"),
+            "full_tiers": list(tiers), "merge_check": merge, "configured": configured}
+
+
+def _render(argv: list[str], base: str, always: list[str]) -> list[str]:
+    out = []
+    for part in argv:
+        if part == ALWAYS_MARK:
+            out.extend(always)
+        else:
+            out.append(part.replace(BASE_MARK, base))
+    return out
+
+
+def test_plan(checks: dict, base: str | None, changed: list[str], tiers: list[str]) -> dict:
+    """What the test step runs (0.9.0): {mode, reason, filter, base, commands, partial}.
+
+    `mode` is `full` (checks.yaml's `test`), `affected` (test_scope.affected with `base`, the main commit merged onto,
+    and the `always` items) or `none` (no package changed: nothing runs). `changed` lists the paths the change makes
+    to main; `tiers` the tiers of the task, or of every train member. `filter` is the affected argv lists, None for
+    a full run; `partial` says the run is not the full suite, so no producer or PLAN command takes it for that.
+    """
+    scope = checks.get("test_scope") or _parse_test_scope(None)
+    full = {"mode": "full", "filter": None, "base": base, "commands": _commands(checks["test"]), "partial": False}
+    if scope["mode"] != "affected":
+        return {**full, "reason": "test_scope.mode is full" if scope["configured"]
+                else "no test_scope in program/checks.yaml"}
+    heavy = sorted({tier for tier in tiers if tier in scope["full_tiers"]})
+    if heavy:
+        return {**full, "reason": f"tier {', '.join(heavy)} is in test_scope.full_tiers"}
+    if not (isinstance(base, str) and _HEX40.match(base)):
+        return {**full, "reason": "the main commit merged onto is not known"}
+    for path in changed:
+        entry = _under(path, scope["full_when"]) or _under(path, BUILTIN_FULL)
+        if entry:
+            return {**full, "reason": f"{path} matches full_when {entry}"}
+    touched = [path for path in changed if _under(path, scope["package_paths"])]
+    if not touched:
+        return {"mode": "none", "filter": None, "base": base, "commands": [], "partial": True,
+                "reason": f"no package changed: none of {len(changed)} changed path(s) is under "
+                          "test_scope.package_paths"}
+    argvs = [_render(argv, base, scope["always"]) for argv in scope["affected"]]
+    return {"mode": "affected", "filter": argvs, "base": base, "commands": _commands(argvs), "partial": True,
+            "reason": f"affected: {len(touched)} changed path(s) under test_scope.package_paths "
+                      f"({_listed(touched, 3)}), none under full_when"}
+
+
+def scope_record(plan: dict | None) -> dict | None:
+    """The part of a test plan the gate records: {mode, reason, filter, base}."""
+    if plan is None:
+        return None
+    return {key: plan[key] for key in ("mode", "reason", "filter", "base")}
+
+
+def scope_lines(plan: dict) -> list[str]:
+    lines = [f"test scope: {plan['mode']} ({plan['reason']})"]
+    for argv in plan["filter"] or []:
+        lines.append(f"test scope: filter {' '.join(argv)}")
+    return lines
+
+
+def gate_run(checks: dict, train: dict | None = None) -> dict | None:
+    """What a results record says of the gate run that wrote it (0.9.0): {kind, test_scope, train}; None when the
+    project has no test_scope section and this is no train, so such a project's records stay as before."""
+    plan = checks.get("test_run")
+    configured = (checks.get("test_scope") or {}).get("configured")
+    if train is None and not configured:
+        return None
+    found = {"kind": "train" if train is not None else "handback"}
+    if plan is not None and (configured or train is not None):
+        found["test_scope"] = scope_record(plan)
+    if train is not None:
+        found["train"] = dict(train)
+    return found
+
+
+def test_step_file(checks: dict, root: Path, head: str, sink: list, task_id: str, task_head: str,
+                   context: dict | None) -> dict:
+    """The file PK_GATE_TEST_RESULTS names (0.5.2): the test step's commands in `root` at `head`. From 0.9.0 an
+    affected or empty run's entries are `partial` and `scope` says the mode, so no producer takes them for the full
+    suite; `gate_run` (with the task and head it is for) is what the producer's record says of this gate run."""
+    plan = checks.get("test_run")
+    partial = bool(plan and plan["partial"])
+    data = {"root": str(root), "head": head,
+            "commands": [dict(entry, partial=True) if partial else entry for entry in sink]}
+    if plan is not None and (context is not None or partial):
+        data["scope"] = scope_record(plan)
+    if context is not None:
+        data.update(gate_run=context, task_id=task_id, task_head=task_head)
+    return data
+
+
+def _full_entries(entries: list | None) -> list | None:
+    """The test-step entries that are the full suite's: an affected run's are partial and never stand for it."""
+    return None if entries is None else [entry for entry in entries if not entry.get("partial")]
+
+
+def changed_paths(root: Path, base: str, tip: str) -> list[str]:
+    """The paths that differ between `base` and `tip`."""
+    return sorted(_git_fields(root, "diff", "--name-only", "--no-renames", "-z", base, tip))
+
+
+def trial_plan(root: Path, checks: dict, trial: Path, tiers: list[str]) -> dict:
+    """The test plan for a trial merge: base is the merge's first parent (the main merged onto), the change what the
+    merge makes to it. A trial that is not a merge (the branch already in main) has no known base: the full suite."""
+    parents = (stepmarks._git(trial, "rev-parse", "HEAD^1", "HEAD^2") or "").split()
+    tip = git(trial, "rev-parse", "HEAD")
+    if len(parents) != 2:
+        return test_plan(checks, None, [], tiers)
+    return test_plan(checks, parents[0], changed_paths(trial, parents[0], tip), tiers)
+
+
+def _step_commands(checks: dict, step: str) -> list[tuple[list[str], int]]:
+    """A step's (argv, expected exit) pairs: the test step's from this run's test plan when there is one."""
+    plan = checks.get("test_run")
+    if step == "test" and plan is not None:
+        return list(plan["commands"])
+    return _commands(checks[step])
+
+
 def _parse_lock(value) -> dict | None:
     """`lock` (0.6.1, KF-52): the heavy lock the gates take, as {name}; a bare name is short for {name: NAME}."""
     if value is None:
@@ -385,6 +566,7 @@ def _parse_checks(data, require: tuple[str, ...]) -> dict:
     import cost  # late: read by pk cost alone (0.8.0)
 
     checks["cost"] = cost.parse_config(data.get("cost"))
+    checks["test_scope"] = _parse_test_scope(data.get("test_scope"))
     for key in require:
         if not checks[key]:
             raise KitError(f"checks.yaml: {key} must list at least one command")
@@ -503,6 +685,62 @@ def _commit_trial(trial: Path, branch: str) -> Path:
     return trial
 
 
+def _merge_into(trial: Path, branch: str, main: str, onto: str, resolved: list | None) -> Path:
+    """Merge `branch` into the trial worktree's HEAD and commit it (`trial_merge`); `main` is where the kit's merge
+    rules are read, `onto` names what is merged into in a refusal. KitError on a conflict the kit leaves."""
+    code, output = run_argv(["git", "-C", str(trial), "merge", "--no-commit", "--no-ff",
+                             f"refs/heads/{branch}"], trial)
+    if code == 0:
+        return _commit_trial(trial, branch)
+    lines, conflicted = conflicts.resolve_index(trial, branch, conflicts.task_of(branch), ref=main)
+    if lines and not conflicted:
+        if resolved is None:
+            for line in lines:
+                _out(line)
+        else:
+            resolved.extend(lines)
+        return _commit_trial(trial, branch)
+    if not conflicted:
+        try:
+            conflicted = _git_fields(trial, "diff", "--name-only", "-z", "--diff-filter=U")
+        except KitError:
+            conflicted = []
+    run_argv(["git", "-C", str(trial), "merge", "--abort"], trial)
+    if conflicted:
+        raise KitError(f"merge of {_show(branch)} into {_show(onto)} conflicts in: "
+                       f"{_show(', '.join(conflicted))}")
+    lines = [ln.strip() for ln in output.splitlines() if ln.strip()]
+    raise KitError(f"merge of {_show(branch)} into {_show(onto)} failed: "
+                   f"{_show(lines[-1]) if lines else f'exit {code}'}")
+
+
+def train_merge(root, branches: list[str], main: str) -> Path:
+    """A temporary detached worktree of the commit `main` with every branch of `branches` merged and committed in
+    order (0.9.0, gate trains), as `trial_merge` merges one; the caller removes it. A branch that does not merge
+    onto main and the branches before it aborts, removes the worktree and raises KitError naming them."""
+    root = Path(root).resolve()
+    for branch in branches:
+        _branch_head(root, branch)
+    trial = Path(tempfile.mkdtemp(prefix="pk-trial-"))
+    try:
+        git(root, "worktree", "add", "--detach", str(trial), main)
+    except KitError:
+        shutil.rmtree(trial, ignore_errors=True)
+        raise
+    try:
+        for index, branch in enumerate(branches):
+            onto = " + ".join([MAIN, *branches[:index]])
+            _merge_into(trial, branch, main, onto, None)
+        return trial
+    except BaseException as exc:
+        problem = _remove_trial(root, trial)
+        if problem and isinstance(exc, KitError):
+            raise KitError(f"{_show(exc)} ({_show(problem)})") from None
+        if problem:
+            _out(f"warning: {problem}", sys.stderr)
+        raise
+
+
 def trial_merge(root, branch: str, main: str = MAIN, resolved: list | None = None) -> Path:
     """Merge `branch` into a temporary detached worktree of `main` and commit the merge there; return its path.
 
@@ -525,30 +763,7 @@ def trial_merge(root, branch: str, main: str = MAIN, resolved: list | None = Non
         shutil.rmtree(trial, ignore_errors=True)  # git never registered it: this is the empty mkdtemp dir
         raise
     try:
-        code, output = run_argv(["git", "-C", str(trial), "merge", "--no-commit", "--no-ff",
-                                 f"refs/heads/{branch}"], trial)
-        if code == 0:
-            return _commit_trial(trial, branch)
-        lines, conflicted = conflicts.resolve_index(trial, branch, conflicts.task_of(branch), ref=main)
-        if lines and not conflicted:
-            if resolved is None:
-                for line in lines:
-                    _out(line)
-            else:
-                resolved.extend(lines)
-            return _commit_trial(trial, branch)
-        if not conflicted:
-            try:
-                conflicted = _git_fields(trial, "diff", "--name-only", "-z", "--diff-filter=U")
-            except KitError:
-                conflicted = []
-        run_argv(["git", "-C", str(trial), "merge", "--abort"], trial)
-        if conflicted:
-            raise KitError(f"merge of {_show(branch)} into {_show(main)} conflicts in: "
-                           f"{_show(', '.join(conflicted))}")
-        lines = [ln.strip() for ln in output.splitlines() if ln.strip()]
-        raise KitError(f"merge of {_show(branch)} into {_show(main)} failed: "
-                       f"{_show(lines[-1]) if lines else f'exit {code}'}")
+        return _merge_into(trial, branch, main, main, resolved)
     except BaseException as exc:  # nothing may leave the trial worktree behind
         problem = _remove_trial(root, trial)
         if problem and isinstance(exc, KitError):
@@ -601,6 +816,14 @@ def _measured(times: dict, step: str) -> float | None:
         else None
 
 
+def _times_key(checks: dict, step: str) -> str:
+    """Where a step's measured time is kept (0.9.0): an affected test step's apart from the full suite's, so a short
+    affected run never lowers the full suite's limit."""
+    if step == "test" and (checks.get("test_run") or {}).get("mode") == "affected":
+        return AFFECTED_TIMES
+    return step
+
+
 def prepare_limits(root: Path, checks: dict) -> list[str]:
     """Set `checks["step_limits"]` for this run and return one line per step whose limit is not STEP_TIMEOUT.
 
@@ -622,13 +845,15 @@ def prepare_limits(root: Path, checks: dict) -> list[str]:
         if scale and step in scale["steps"]:
             floor = scale["floor"] or limit
             cap = scale["cap"] or 2 * floor
-            last = _measured(times, step)
+            last = _measured(times, _times_key(checks, step))
+            kind = " affected" if _times_key(checks, step) != step else ""
             if last is None:
-                limit, how = floor, f"scaled, no run measured on this machine yet: the floor {floor}, cap {cap}"
+                limit, how = floor, (f"scaled, no{kind} run measured on this machine yet: the floor {floor}, "
+                                     f"cap {cap}")
             else:
                 limit = min(cap, max(floor, math.ceil(scale["margin"] * last)))
-                how = (f"scaled: {scale['margin']:g} x {last:.0f} s measured on this machine by the last run, "
-                       f"floor {floor}, cap {cap}")
+                how = (f"scaled: {scale['margin']:g} x {last:.0f} s measured on this machine by the last{kind} "
+                       f"run, floor {floor}, cap {cap}")
         computed[step] = limit
         runs = checks.get("e2e") is not None if step == "e2e" else step == "plan" or bool(checks.get(step))
         if limit != STEP_TIMEOUT and runs:
@@ -650,7 +875,8 @@ def save_times(root: Path, checks: dict) -> None:
         for step in scale["steps"]:
             if step in taken:
                 seconds, timed_out = taken[step]
-                data[step] = {"seconds": round(seconds, 1), "at": utc_now(), "timed_out": timed_out}
+                data[_times_key(checks, step)] = {"seconds": round(seconds, 1), "at": utc_now(),
+                                                  "timed_out": timed_out}
         tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
         tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         os.replace(tmp, path)
@@ -948,10 +1174,7 @@ def _run_late_steps(checks: dict, cwd: Path, skip: tuple[str, ...] = (), sink: l
     steps = tuple(step for step in PARALLEL_STEPS if step not in skip)
     if checks["parallel_steps"]:
         return _run_parallel(checks, cwd, steps, sink)
-    if _RESUME is not None:
-        return all(_print_result(_gate_step(step, checks, cwd, sink if step == "test" else None)) for step in steps)
-    return all(_run_commands(step, _commands(checks[step]), cwd, sink=sink if step == "test" else None,
-                             timeout=step_limit(checks, step)) for step in steps)
+    return all(_print_result(_gate_step(step, checks, cwd, sink if step == "test" else None)) for step in steps)
 
 
 def _build_tree(tree: dict, trial: Path) -> dict | None:
@@ -965,7 +1188,9 @@ def _gate_step(step: str, checks: dict, cwd: Path, sink: list | None,
                tree: str = "tree") -> tuple[bool, list[str]]:
     """One of build, compile_check, test, scan, extra_gate as (passed, lines): through `_marked_step` while a gate
     resumes (KF-80), with the identity `_RESUME[tree]` (build and compile_check use `build_tree`)."""
-    commands, timeout = _commands(checks[step]), step_limit(checks, step)
+    commands, timeout = _step_commands(checks, step), step_limit(checks, step)
+    if step == "test" and (checks.get("test_run") or {}).get("mode") == "none":
+        return True, ["step test: no package changed; nothing run"]
     if _RESUME is None or _RESUME[tree] is None:
         return _step_lines(step, commands, cwd, sink=sink, timeout=timeout)
     return _marked_step(step, commands, cwd, task_id=_RESUME["task"], tree=_RESUME[tree], sink=sink,
@@ -974,6 +1199,28 @@ def _gate_step(step: str, checks: dict, cwd: Path, sink: list | None,
 
 def _commands(argvs: list[list[str]]) -> list[tuple[list[str], int]]:
     return [(argv, 0) for argv in argvs]
+
+
+def _plan_test(root: Path, checks: dict, trial: Path, tiers: list[str], merge: bool = False) -> None:
+    """Set this run's test plan (`checks["test_run"]`, 0.9.0) for the trial merge and print it when the project has a
+    test_scope section; the trial is removed when that fails. The merge check runs the full suite unless
+    `test_scope.merge_check` is `scoped`."""
+    try:
+        scope = checks["test_scope"]
+        if merge and scope["merge_check"] != "scoped":
+            plan = {**test_plan(checks, None, [], tiers),
+                    "reason": "test_scope.merge_check is full: the merge check runs the whole suite"}
+        else:
+            plan = trial_plan(root, checks, trial, tiers)
+    except BaseException:
+        problem = _remove_trial(root, trial)
+        if problem:
+            _out(f"warning: {problem}", sys.stderr)
+        raise
+    checks["test_run"] = plan
+    if scope["configured"]:
+        for line in scope_lines(plan):
+            _out(line)
 
 
 def _with_trial(root: Path, trial: Path, body) -> int:
@@ -1278,7 +1525,7 @@ def _unexpected_changes(wt: Path, allowed: str) -> list[str]:
 
 
 def _evidence_step(wt: Path, task_id: str, env: dict | None = None, reused: dict | None = None,
-                   limit: int = STEP_TIMEOUT) -> bool:
+                   limit: int = STEP_TIMEOUT, gate_run: dict | None = None) -> bool:
     """Run produce.py (with `env`), or write the reused record when `reused` names one, then judge the task's
     latest results record.
 
@@ -1300,7 +1547,7 @@ def _evidence_step(wt: Path, task_id: str, env: dict | None = None, reused: dict
         return False
     if reused is not None:
         try:
-            written = reuse_module.write(wt, task_id, reused)
+            written = reuse_module.write(wt, task_id, reused, gate_run=gate_run)
         except KitError as exc:
             _out("FAILED: evidence " + " ".join(str(exc).replace(str(wt) + "/", "").split()))
             return False
@@ -1650,7 +1897,8 @@ def _late_and_evidence(checks: dict, task_id: str, wt: Path, authoritative: byte
     if not _e2e_step(checks, wt, e2e or [], merge=False):
         return 1
     path = results / "test-step.json"
-    write_json(path, {"root": str(wt), "head": git(wt, "rev-parse", "HEAD"), "commands": sink})
+    head = git(wt, "rev-parse", "HEAD")
+    write_json(path, test_step_file(checks, wt, head, sink, task_id, head, gate_run(checks)))
     try:
         plan = parse_plan(drop_bom(authoritative.decode("utf-8", "replace")))
     except KitError as exc:
@@ -1661,7 +1909,7 @@ def _late_and_evidence(checks: dict, task_id: str, wt: Path, authoritative: byte
         return 1
     # KF-33 (0.6.0): with evidence.plan_reuse_test, a PLAN command identical to a test command of this run's test step
     # (same argv, same worktree) takes its result; the test step's results file for produce.py stays as it was.
-    recorded = sink if checks["evidence"]["plan_reuse_test"] and reused is None else None
+    recorded = _full_entries(sink) if checks["evidence"]["plan_reuse_test"] and reused is None else None
     if not _run_commands("plan", plan, wt, recorded=recorded, timeout=step_limit(checks, "plan")):
         return 1
     env = dict(os.environ, **{evidence_module.GATE_TEST_ENV: str(path)})
@@ -1862,6 +2110,8 @@ def _handback(root: Path, task_id: str, branch: str, worktree, no_reuse: bool, n
         _REFUSED_AT = "trial_merge"
         trial = trial_merge(root, branch)
         _REFUSED_AT = "gate"
+        if meta["tier"] != "light":
+            _plan_test(root, checks, trial, [meta["tier"]])
         code = _limited(root, checks, lambda: _with_trial(
             root, trial, lambda: (0 if prepare_tree_step(root, checks, trial, "handback", sha) else 1)
             # 0.7.7 (KF-78): and the task worktree, where test, scan, extra_gate, e2e, plan and evidence run
@@ -2014,6 +2264,8 @@ def _merge_check(root: Path, branch: str, inspected: str | None, suite: bool) ->
         _REFUSED_AT = "trial_merge"
         trial = trial_merge(root, branch)
         _REFUSED_AT = "gate"
+        if suite and meta["tier"] != "light":
+            _plan_test(root, checks, trial, [meta["tier"]], merge=True)
         code = _limited(root, checks, lambda: _with_trial(root, trial, steps)) if suite else _with_trial(
             root, trial, steps)
     if code:
@@ -2026,6 +2278,285 @@ def _merge_check(root: Path, branch: str, inspected: str | None, suite: bool) ->
         return 0
     _PASSED = ("merge", branch, sha)
     return 0
+
+
+# --- gate trains (0.9.0) ---------------------------------------------------------
+
+def regate_lines(task_ids: list[str]) -> list[str]:
+    """One line per member: the single-task hand-back gate to run in place of the train."""
+    return [f"train: re-gate {task_id} alone: pk gate handback {task_id} --branch task/{task_id}"
+            for task_id in task_ids]
+
+
+def train(root, task_ids: list[str], no_reuse: bool = False) -> int:
+    """`pk gate train ID1 ID2 ...` (0.9.0): one hand-back gate run for several tasks; 0 when every member passed.
+
+    Before anything heavy: every member is a task branch with its clean worktree and passes the hand-back gate's
+    cheap refusals (guarded files, tier, its SPEC, PLAN and review.md or brief, the early evidence checks), and
+    `pk merge check` alone; a light-tier member is refused (it has no test step to share). Then, under the heavy lock,
+    the tree of main with every member merged in order (`train_merge`: a member that does not merge onto main and
+    the members before it refuses the train) runs the shared steps once: build, compile_check, the test step (the
+    test plan over the union of the members' changes, the full suite when any member needs it), scan, extra_gate and
+    e2e when a member's change asks for it. Then, member by member in order, in each member's worktree: the PLAN
+    commands, produce.py (or a reused record) with `gate_run.train` naming the train, its members, the member's
+    position, main and the tree object tested, the drift report and the extensions' steps.
+
+    A shared step that fails fails the train: no producer runs, so no member gets a record, and each member's
+    single-task re-gate is printed. A member that fails stops the train there: the members before it keep their
+    records, and the failed member and those after it are named for re-gates. Each member gets its own outcome
+    record; one `OK:` line per member is printed, last, only when every member passed. Steps are never resumed from
+    marks in a train.
+    """
+    root = Path(root).resolve()
+    global _FAILURE, _PATTERNS, _REFUSED_AT, _PASSED
+    _FAILURE, _PATTERNS, _REFUSED_AT, _PASSED = None, [], "gate", None
+    state = {"members": [], "passed": [], "failed": None, "shared": False}
+    refusal = None
+    try:
+        code = _train(root, list(task_ids), no_reuse, state)
+    except KitError as exc:
+        code, refusal = 1, exc
+    try:
+        main = git(root, "rev-parse", MAIN_REF)
+    except KitError:
+        main = ""
+    try:
+        common = Path(git(root, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+    except KitError:
+        common = None
+    worst = None
+    for task_id in task_ids:
+        if not _TASK.match(str(task_id)):
+            continue
+        try:
+            head = _branch_head(root, f"task/{task_id}")
+        except KitError:
+            head = ""
+        if task_id in state["passed"] and code == 0:
+            rec = outcome.record(task_id=task_id, kind="handback", result="pass", cls="none", step="", reason="",
+                                 head=head, main=main, where="local")
+        elif task_id in state["passed"]:
+            continue  # its record stands; it needs no new outcome
+        else:
+            failure = _FAILURE if (state["shared"] or state["failed"] == task_id) else None
+            reason = (failure["reason"] if failure else _show(refusal) if refusal
+                      else f"train refused before its steps ran" if not state["members"]
+                      else "an earlier member of the train failed")
+            rec = outcome.record(task_id=task_id, kind="handback", result="fail",
+                                 cls=failure["cls"] if failure else "refused",
+                                 step=failure["step"] if failure else _REFUSED_AT, reason=reason, head=head,
+                                 main=main, where="local")
+        try:
+            if common is not None:
+                rec = outcome.demote_repeat(common, task_id, rec)
+                outcome.write(common, task_id, rec)
+        except (KitError, OSError, ValueError) as exc:
+            _out(f"gate outcome file: none ({_show(exc)})")
+        _out(f"{task_id}: {outcome.line(rec)}")
+        if worst is None or (rec["result"] == "fail" and worst["result"] == "pass"):
+            worst = rec
+    if refusal is not None:
+        raise refusal
+    if code == 0:
+        for task_id, branch, sha in state["ok"]:
+            _print_ok("handback", branch, sha)
+        return 0
+    return outcome.exit_code(worst) if worst is not None and worst["result"] == "fail" else 1
+
+
+def _train(root: Path, task_ids: list[str], no_reuse: bool, state: dict) -> int:
+    global _PATTERNS, _REFUSED_AT
+    if len(task_ids) < 2:
+        raise KitError("a gate train takes at least two task IDs (one task: pk gate handback)")
+    if len(set(task_ids)) != len(task_ids):
+        raise KitError("a gate train names each task once")
+    if not _ext_ready(root, "the gate train"):
+        return 1
+    checks = load_checks_at(root, MAIN, require=("build", "test", "scan"))
+    _PATTERNS = checks["gate_runs"]["timeout_patterns"]
+    members = []
+    for task_id in task_ids:
+        branch = f"task/{task_id}"
+        _task_branch(task_id, branch)
+        sha = _branch_head(root, branch)
+        wt = _task_worktree(root, task_id, branch, None, command="pk gate train")
+        _out(f"train: member {len(members) + 1} of {len(task_ids)}: {task_id} at {sha}")
+        guarded = _guarded_changes(root, task_id, branch, MAIN, checks["guarded_files"])
+        if guarded:
+            _REFUSED_AT = "guarded_files"
+            _out(f"FAILED: guarded files changed: {', '.join(guarded)}")
+            return _refused(task_ids)
+        meta = task_meta(root, task_id)
+        if meta["tier"] == "light":
+            _out(f"FAILED: tier {task_id} is light: a light task has no test step to share; gate it alone")
+            return _refused(task_ids)
+        if not _tier_step(root, task_id, branch, checks, meta):
+            return _refused(task_ids)
+        authoritative = _definition(root, wt, task_id, meta)
+        if authoritative is None or not _early_evidence(wt, task_id):
+            return _refused(task_ids)
+        _accepted_late_work(wt, task_id)
+        _REFUSED_AT = "merge_check"
+        _, resolved, remaining = conflicts.check(root, branch)
+        if remaining:
+            _out(f"FAILED: merge {branch} does not pass pk merge check alone: it conflicts with main in: "
+                 f"{', '.join(remaining)}")
+            return _refused(task_ids)
+        _REFUSED_AT = "gate"
+        members.append({"id": task_id, "branch": branch, "sha": sha, "wt": wt, "meta": meta,
+                        "authoritative": authoritative,
+                        "e2e": e2e_reasons(root, branch, checks, merge=False)})
+    main = git(root, "rev-parse", MAIN_REF)
+    import trains  # late: trains reads the store only
+
+    ident = trains.train_id(main, [(m["id"], m["sha"]) for m in members])
+    _out(f"train: {ident}: {' then '.join(m['id'] for m in members)} onto main at {main}")
+    with heavy(root, checks, f"gate-train-{ident}"), keeping(root, members[0]["id"]):
+        _REFUSED_AT = "trial_merge"
+        try:
+            tree_dir = train_merge(root, [m["branch"] for m in members], main)
+        except KitError as exc:
+            _out(f"FAILED: merge the members do not merge in order: {_show(exc)}")
+            return _refused(task_ids)
+        _REFUSED_AT = "gate"
+        state["members"] = members
+        try:
+            tip = git(tree_dir, "rev-parse", "HEAD")
+            tree = git(tree_dir, "rev-parse", "HEAD^{tree}")
+            checks["test_run"] = test_plan(checks, main, changed_paths(tree_dir, main, tip),
+                                           [m["meta"]["tier"] for m in members])
+        except BaseException:
+            problem = _remove_trial(root, tree_dir)
+            if problem:
+                _out(f"warning: {problem}", sys.stderr)
+            raise
+        for line in scope_lines(checks["test_run"]):
+            _out(line)
+        _out(f"train: the shared steps run once on main + {' + '.join(m['id'] for m in members)} (tree {tree})")
+        code = _limited(root, checks, lambda: _with_trial(root, tree_dir, lambda: _train_steps(
+            root, checks, members, tree_dir, tip, tree, main, ident, no_reuse, state)))
+    if code:
+        return code
+    state["ok"] = []
+    for m in members:
+        if git(m["wt"], "rev-parse", "HEAD") != m["sha"] or _branch_head(root, m["branch"]) != m["sha"]:
+            _out(f"FAILED: {m['branch']} moved during the gate train")
+            state["passed"] = [p for p in state["passed"] if p != m["id"]]
+            return 1
+        state["ok"].append((m["id"], m["branch"], m["sha"]))
+    return 0
+
+
+def _refused(task_ids: list[str]) -> int:
+    """Print the single-task re-gates of a train refused before its steps ran; 1."""
+    _out("train: refused before anything ran; nothing was built or tested")
+    for line in regate_lines(task_ids):
+        _out(line)
+    return 1
+
+
+def _train_steps(root: Path, checks: dict, members: list[dict], tree_dir: Path, tip: str, tree: str, main: str,
+                 ident: str, no_reuse: bool, state: dict) -> int:
+    """The shared steps on the train's tree, then each member's own steps in its worktree."""
+    ids = [m["id"] for m in members]
+    if not prepare_tree_step(root, checks, tree_dir, "handback", tip):
+        state["shared"] = True
+        return _shared_failed(ids)
+    for m in members:
+        if not prepare_tree_step(root, checks, m["wt"], "worktree", m["sha"]) or \
+                not _tier_unchanged(m["wt"], m["id"], m["meta"]):
+            state["shared"] = True
+            return _shared_failed(ids)
+    if not ext_check_step(root, checks, members[-1]["branch"], tree_dir):
+        state["shared"] = True
+        return _shared_failed(ids)
+    for step in ("build", "compile_check"):
+        if not _run_commands(step, _commands(checks[step]), tree_dir, timeout=step_limit(checks, step)):
+            state["shared"] = True
+            return _shared_failed(ids)
+    sink: list = []
+    if not _run_late_steps(checks, tree_dir, sink=sink):
+        state["shared"] = True
+        return _shared_failed(ids)
+    reasons = [f"{m['id']}: {reason}" for m in members for reason in m["e2e"]]
+    if not _e2e_step(checks, tree_dir, reasons, merge=False):
+        state["shared"] = True
+        return _shared_failed(ids)
+    _out("train: the shared steps passed; each member's own steps follow, in order")
+    results = Path(tempfile.mkdtemp(prefix="pk-gate-test-"))
+    import trains  # late: trains reads the store only
+
+    try:
+        order = [(m["id"], m["sha"]) for m in members]
+        for position, m in enumerate(members, 1):
+            _out(f"train: member {position} of {len(members)}: {m['id']}")
+            context = {"kind": "train", "test_scope": scope_record(checks["test_run"]),
+                       "train": trains.context(ident, order, position, main, tree)}
+            path = results / f"test-step-{position}.json"
+            write_json(path, test_step_file(checks, tree_dir, tip, sink, m["id"], m["sha"], context))
+            with keeping(root, m["id"]):
+                passed = _train_member(checks, m, path, context, no_reuse)
+            if not passed:
+                state["failed"] = m["id"]
+                _out(f"FAILED: train {ident} stopped at {m['id']}; the members before it keep their records")
+                for line in regate_lines(ids[position - 1:]):
+                    _out(line)
+                return 1
+            if ext_steps("handback", root, checks, m["id"], m["branch"], m["sha"], m["wt"], worktree=m["wt"],
+                         trial=tree_dir):
+                state["failed"] = m["id"]
+                for line in regate_lines(ids[position - 1:]):
+                    _out(line)
+                return 1
+            state["passed"].append(m["id"])
+            _deferred_lines(m["wt"], m["id"], m["branch"])
+        return 0
+    finally:
+        shutil.rmtree(results, ignore_errors=True)
+
+
+def _shared_failed(task_ids: list[str]) -> int:
+    _out("FAILED: train a shared step failed, so no member gets a record")
+    for line in regate_lines(task_ids):
+        _out(line)
+    return 1
+
+
+def _train_member(checks: dict, m: dict, path: Path, context: dict, no_reuse: bool) -> bool:
+    """One member's own steps in its worktree: PLAN commands, produce.py (or a reused record), the train check of the
+    new record and the drift report."""
+    wt, task_id = m["wt"], m["id"]
+    reused = _reusable(checks, task_id, wt, no_reuse)
+    limit = STEP_TIMEOUT
+    if reused is None:
+        limit, said = evidence_limit(wt, task_id, checks["evidence"])
+        if limit != STEP_TIMEOUT:
+            _out(said)
+        warning = plant_estimate(wt, task_id, limit=limit)
+        if warning:
+            _out(warning)
+    try:
+        plan = parse_plan(drop_bom(m["authoritative"].decode("utf-8", "replace")))
+    except KitError as exc:
+        _out(f"FAILED: plan {exc}")
+        return False
+    if not plan:
+        _out(f'FAILED: {"brief" if m["meta"]["fast"] else "plan"} no commands under "{PLAN_SECTION}"')
+        return False
+    # The shared test step ran on the train's tree, not in this worktree: no PLAN command takes its result.
+    if not _run_commands("plan", plan, wt, timeout=step_limit(checks, "plan")):
+        return False
+    env = dict(os.environ, **{evidence_module.GATE_TEST_ENV: str(path)})
+    if not _evidence_step(wt, task_id, env=env, reused=reused, limit=limit, gate_run=context):
+        return False
+    entry = store.read_pointer(wt, task_id).get("results")
+    data = store.load(wt, entry["path"], entry["digest"]) if entry is not None else None
+    if not isinstance(data, dict) or (data.get("gate_run") or {}).get("train") != context["train"]:
+        _out(f"FAILED: evidence {entry['path'] if entry else 'the new record'} does not name train "
+             f"{context['train']['id']} (its producer's kit is older than 0.9.0: merge main into "
+             f"task/{task_id}, or gate it alone)")
+        return False
+    return _stale_step(wt)
 
 
 # --- gate claims -------------------------------------------------------------------
@@ -2357,10 +2888,10 @@ def _show_outcome(root, task_id: str, as_json: bool) -> int:
 
 def cmd_gate(args: argparse.Namespace) -> int:
     action = getattr(args, "gate_action", None)
-    if action not in ("handback", "merge-check", "binding", "rejudge", "plants", "claims", "validate",
+    if action not in ("handback", "train", "merge-check", "binding", "rejudge", "plants", "claims", "validate",
                       "outcome"):
-        raise KitError("gate needs an action: handback, merge-check, binding, rejudge, plants, claims, validate or "
-                       "outcome")
+        raise KitError("gate needs an action: handback, train, merge-check, binding, rejudge, plants, claims, "
+                       "validate or outcome")
     if action == "rejudge":
         import rejudge  # late: rejudge imports this module
 
@@ -2378,6 +2909,8 @@ def cmd_gate(args: argparse.Namespace) -> int:
         if action == "handback":
             return handback(root, args.task_id, args.branch, worktree=args.worktree, no_reuse=args.no_reuse,
                             no_resume=args.no_resume)
+        if action == "train":
+            return train(root, args.task_ids, no_reuse=args.no_reuse)
         if action == "merge-check":
             return merge_check(root, args.branch, inspected=args.inspected)
     except lock_module.Signalled as exc:
@@ -2408,6 +2941,14 @@ def _configure(parser: argparse.ArgumentParser) -> None:
                                                               "evidence.reuse_unchanged_code would reuse a record")
     hand.add_argument("--no-resume", action="store_true", help="run every step even when "
                                                                "gate_runs.resume_passed_steps is on, and keep no marks")
+    trained = actions.add_parser(
+        "train", help="one hand-back gate run for several tasks (0.9.0): build, compile check, the test step and scans "
+                      "once on main with every member merged in order, then each member's PLAN commands and producer; "
+                      "each record names the train, and members merge in train order")
+    trained.add_argument("task_ids", metavar="ID", nargs="+", help="two or more task IDs, in the order they will merge; "
+                                                                   "each with its branch task/<ID> and worktree")
+    trained.add_argument("--no-reuse", action="store_true", help="run every member's producer even when "
+                                                                 "evidence.reuse_unchanged_code would reuse a record")
     # No subcommand takes a main-branch option: the rules are always read from `main`.
     merge = actions.add_parser("merge-check", help="the controller's gate run before a merge: guarded files, "
                                                    "SPEC, PLAN and review.md, then build, test and scan on a "
@@ -2435,5 +2976,5 @@ def _configure(parser: argparse.ArgumentParser) -> None:
 
 
 def register(add_command) -> None:
-    add_command("gate", cmd_gate, help="gate runner: handback, merge-check, binding, rejudge, plants, claims, validate, "
-                                       "outcome", configure=_configure)
+    add_command("gate", cmd_gate, help="gate runner: handback, train, merge-check, binding, rejudge, plants, claims, "
+                                       "validate, outcome", configure=_configure)

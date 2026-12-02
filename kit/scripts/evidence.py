@@ -31,6 +31,7 @@ Known limits:
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import secrets
@@ -415,6 +416,7 @@ class Evidence(_MirrorCleanup):
         self.planted_bugs_timing: dict | None = None  # {seconds, rows, workers} of the judged rows (0.5.3)
         self.plants_reused_from: list[dict] | None = None  # plants records of the reused record (0.5.3)
         self.references: list[dict] = []  # {path, sha256} of legacy evidence the work builds on (0.7.0)
+        self.gate_run: dict | None = gate_run_context(self.task_id, self.head)  # what the gate says of its run (0.9.0)
 
     @classmethod
     def judging_at(cls, root, head: str) -> "Evidence":
@@ -947,6 +949,8 @@ class Evidence(_MirrorCleanup):
             data["plants_reused_from"] = [dict(item) for item in self.plants_reused_from]
         if self.references:
             data["references"] = [dict(item) for item in self.references]
+        if self.gate_run is not None:
+            data["gate_run"] = json_copy(self.gate_run)
         # last line of defence: never append what validate or the lint would refuse
         problems = validate_results(data) + lint_record(data, self.root)
         if problems:
@@ -956,6 +960,72 @@ class Evidence(_MirrorCleanup):
 
 
 # --- the gate's test-step output (0.5.2) ------------------------------------------
+
+def json_copy(value):
+    """A deep copy of a JSON value."""
+    return json.loads(json.dumps(value))
+
+
+def gate_run_context(task_id: str, head: str) -> dict | None:
+    """What the hand-back gate (or a gate train) says of the run that is producing this task's record at `head`
+    (0.9.0): the `gate_run` of the file PK_GATE_TEST_RESULTS names, when that file is for this task and head; else
+    None. `Evidence.write` records it as the record's `gate_run`: the test step's scope (mode, reason, filter, base)
+    and, for a train member, the train (id, members in order, position, main and the tree it was tested on)."""
+    name = os.environ.get(GATE_TEST_ENV)
+    if not name:
+        return None
+    try:
+        data = read_json(Path(name))
+    except KitError:
+        return None
+    if not isinstance(data, dict) or data.get("task_id") != task_id or data.get("task_head") != head:
+        return None
+    found = data.get("gate_run")
+    return json_copy(found) if isinstance(found, dict) and not gate_run_problems(found) else None
+
+
+GATE_RUN_KINDS = ("handback", "train")
+SCOPE_MODES = ("full", "affected", "none")
+
+
+def gate_run_problems(value) -> list[str]:
+    """Why a results record's optional `gate_run` (0.9.0) is malformed: {kind, test_scope?, train?}."""
+    if not isinstance(value, dict) or value.get("kind") not in GATE_RUN_KINDS \
+            or set(value) - {"kind", "test_scope", "train"}:
+        return ["must be {kind: handback or train, test_scope?, train?}"]
+    problems = []
+    scope = value.get("test_scope")
+    if "test_scope" in value and not (
+            isinstance(scope, dict) and set(scope) == {"mode", "reason", "filter", "base"}
+            and scope["mode"] in SCOPE_MODES and isinstance(scope["reason"], str)
+            and (scope["base"] is None or (isinstance(scope["base"], str) and _HEX40.match(scope["base"])))
+            and (scope["filter"] is None or (isinstance(scope["filter"], list) and all(
+                isinstance(argv, list) and argv and all(isinstance(part, str) for part in argv)
+                for argv in scope["filter"])))):
+        problems.append("test_scope must be {mode: full, affected or none, reason, filter: argv lists or null, "
+                        "base: 40-hex sha or null}")
+    train = value.get("train")
+    if (value["kind"] == "train") != ("train" in value):
+        problems.append("a train's record names its train, and only a train's")
+    elif "train" in value and train_problems(train):
+        problems.extend(train_problems(train))
+    return problems
+
+
+def train_problems(train) -> list[str]:
+    """Why a `gate_run.train` (0.9.0) is malformed: {id, members: [{task_id, head}], position, main, tree}."""
+    ok = (isinstance(train, dict) and set(train) == {"id", "members", "position", "main", "tree"}
+          and isinstance(train["id"], str) and re.match(r"T-[0-9a-f]{12}\Z", train["id"])
+          and isinstance(train["members"], list) and len(train["members"]) >= 2
+          and all(isinstance(m, dict) and set(m) == {"task_id", "head"} and isinstance(m["task_id"], str)
+                  and _REF.match(m["task_id"]) and isinstance(m["head"], str) and _HEX40.match(m["head"])
+                  for m in train["members"])
+          and len({m["task_id"] for m in train["members"]}) == len(train["members"])
+          and _is_int(train["position"]) and 1 <= train["position"] <= len(train["members"])
+          and all(isinstance(train[key], str) and _HEX40.match(train[key]) for key in ("main", "tree")))
+    return [] if ok else ["train must be {id: T-<12 hex>, members: at least two distinct {task_id, head: 40-hex}, "
+                          "position: 1-based, main: 40-hex, tree: 40-hex}"]
+
 
 def gate_test_output(root, head: str, argv: list[str], with_resumed: bool = False) -> tuple | None:
     """(exit, full output) of `argv` as the hand-back gate's test step ran it in `root` at `head`, or None.
@@ -975,9 +1045,12 @@ def gate_test_output(root, head: str, argv: list[str], with_resumed: bool = Fals
     if not isinstance(data, dict) or data.get("head") != head or not isinstance(data.get("root"), str) \
             or Path(data["root"]).resolve() != Path(root).resolve() or not isinstance(data.get("commands"), list):
         return None
+    scope = data.get("scope")
+    if scope is not None and (not isinstance(scope, dict) or scope.get("mode") != "full"):
+        return None  # 0.9.0: an affected (or no) test run is never the full suite a producer asks for
     for command in data["commands"]:
         if isinstance(command, dict) and command.get("argv") == argv and _is_int(command.get("exit")) \
-                and isinstance(command.get("output"), str):
+                and isinstance(command.get("output"), str) and command.get("partial") is not True:
             return (command["exit"], command["output"]) + ((command["resumed_at"],) if isinstance(
                 command.get("resumed_at"), str) and with_resumed else ())
     return None
@@ -1494,6 +1567,13 @@ def validate_results(data) -> list[str]:
             for item in references) and len({item["path"] for item in references}) == len(references)):
         bad("references", "must be a non-empty list of {path, sha256} with distinct paths (legacy evidence the work "
                           "cites; Evidence.reference writes it)")
+    if "gate_run" in data:
+        for problem in gate_run_problems(data["gate_run"]):
+            bad("gate_run", problem)
+        train = data["gate_run"].get("train") if isinstance(data["gate_run"], dict) else None
+        if isinstance(train, dict) and not train_problems(train) and \
+                train["members"][train["position"] - 1] != {"task_id": data["task_id"], "head": data["head"]}:
+            bad("gate_run", "train does not name this record's task and head at its position")
     children = data.get("children", [])
     if not isinstance(children, list) or not all(
             isinstance(child, dict) and set(child) == {"task_id", "kind", "digest", "drift"}
@@ -2014,11 +2094,17 @@ def accept(root, task_id: str, data) -> dict:
                            f"files (its status, latest.json, report.md, results/, acceptance/, plants/): {late}")
     if data["decision"] == "accepted_development":
         import latework  # late: keeps the module graph flat
+        import trains  # late, likewise (0.9.0)
 
         problem = coverage_problem(root, task_id, entry, record) \
             or latework.early_problem(root, task_id, str(record.get("head")), "pk evidence accept")
         if problem:
             raise KitError(problem)
+        refusals, notes = trains.problems(root, task_id, record, git(root, "rev-parse", "HEAD"), strict=False)
+        if refusals:
+            raise KitError("; ".join(refusals))
+        for note in notes:
+            print(f"note: {note}", file=sys.stderr)
     return store.record(root, task_id, "acceptance", data)
 
 

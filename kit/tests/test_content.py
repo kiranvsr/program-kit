@@ -391,10 +391,11 @@ READING = {
 }
 # What the same roles had to read in 0.2.0: three rule files (14.1 KB) and, for the controller, all four briefs,
 # the start and execute playbooks and the hand-off playbook. The 0.3.0 sets must stay under these, except as noted.
-READING_0_2_KB = {"Controller or successor": 55.7, "Implementer, full or standard tier": 20.1,
+READING_0_2_KB = {"Controller or successor": 56.3, "Implementer, full or standard tier": 20.1,
                   "Implementer, light tier": 19.6, "QA": 21.5, "Spec QA": 17.9}
-# The controller's ceiling is 55.7, not the 54.7 of 0.2.0: 0.8.0 raised it by 1 KB for the lessons register, the gate
-# outcome classes and blind spec QA, which the controller reads in its brief and the execute playbook.
+# The controller's ceiling is 56.3, not the 54.7 of 0.2.0: 0.8.0 raised it by 1 KB for the lessons register, the gate
+# outcome classes and blind spec QA, which the controller reads in its brief and the execute playbook. 0.9.0 raised it
+# to 56.3 for the affected-only test step and gate trains, one line of the execute playbook's gate step.
 # The full or standard implementer's ceiling is 20.1, not 19.6: 0.8.0 added the red-first report line (KF-85).
 # QA's ceiling is 21.5, not the 20.0 of 0.2.0: working rule W12 added a paragraph to part 2, which QA reads (20.5), and
 # 0.8.0 added the resumed-test line to the QA brief (KF-80).
@@ -604,7 +605,7 @@ class TaughtYamlTests(unittest.TestCase):
 
 # The documented slow set (docs/DESIGN.md section 13): only these modules gate cases behind KIT_TESTS_SLOW.
 SLOW_MODULES = ["test_end_to_end.py", "test_evidence.py", "test_ext.py", "test_gate.py", "test_gate_reuse.py",
-                "test_gate_steps.py", "test_install.py", "test_land.py", "test_parallel_plants.py",
+                "test_gate_scope.py", "test_gate_steps.py", "test_gate_train.py", "test_install.py", "test_land.py", "test_parallel_plants.py",
                 "test_plant_chunks.py", "test_rejudge.py", "test_stepmarks.py", "test_tiers.py"]
 SLOW_IMPORT = re.compile(r"^(?:from _slow import|import _slow\b)", re.M)
 

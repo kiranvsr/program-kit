@@ -108,14 +108,14 @@ def find(root, task_id: str, config: dict) -> tuple[dict | None, str]:
     return {"entry": entry, "data": data}, ""
 
 
-def write(root, task_id: str, found: dict) -> dict:
+def write(root, task_id: str, found: dict, gate_run: dict | None = None) -> dict:
     """Append the reused record for HEAD and point the task's pointer at it; the append result of `Evidence.write`.
 
     The old record's input paths are hashed again at HEAD (those still tracked); its commands, planted-bug rows,
     blocked_by and deviations are copied unchanged; `reused_from` names the old record by path, digest and head.
     When the old record deferred planted-bug rows (0.5.3), `plants_reused_from` names the plants records bound to it
     or to a record it reused in turn: judged on the same code, they count for the new record too, and its deferred
-    rows still pending are judged with `pk gate plants` at the new head.
+    rows still pending are judged with `pk gate plants` at the new head. `gate_run` (0.9.0) is this gate run's.
     """
     entry, old = found["entry"], found["data"]
     run = evidence_module.Evidence(root, task_id)
@@ -126,6 +126,7 @@ def write(root, task_id: str, found: dict) -> dict:
     run.planted_bug_rows = [dict(row) for row in old["planted_bugs"]]
     run.blocked_by, run.deviations = list(old["blocked_by"]), list(old["deviations"])
     run.reused_from = {"path": entry["path"], "digest": entry["digest"], "head": old["head"]}
+    run.gate_run = gate_run  # 0.9.0: what this gate run says of itself (a train member's train), never the old one's
     if any(evidence_module.is_deferred(row) for row in old["planted_bugs"]):
         chain = evidence_module.plants_chain(root, entry, old)
         run.plants_reused_from = [{"path": item["path"], "digest": item["digest"]}

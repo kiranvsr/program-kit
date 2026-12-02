@@ -47,6 +47,7 @@ import rulings as rulings_module
 import status as status_module
 import store
 import tracker
+import trains
 from common import (KitError, PRIMARY_BRANCH, Refusal, find_root, git, read_json, read_yaml, run_argv, utc_now,
                     write_json)
 
@@ -510,6 +511,9 @@ def merge(root: Path, task_id: str, inspected: str | None = None, round_name: st
     problem = rulings_module.rewritten(root) or _accepted_problem(root, task_id, sha, meta["tier"])
     if problem:
         raise KitError(problem)
+    refusals, _ = trains.problems(root, task_id, trains.record_at(root, task_id, sha), sha, strict=True)
+    if refusals:  # 0.9.0: a train member lands only after the members before it, as they were tested
+        raise KitError("; ".join(refusals))
     data = None
     if round_name is not None:
         if meta["tier"] == "full":
@@ -593,8 +597,16 @@ def merge_check(root: Path, task_id: str) -> int:
         checks = {}
     for reason in gate.e2e_reasons(Path(root).resolve(), branch, checks, merge=True) if checks.get("e2e") else []:
         gate._out(f"e2e: {reason}; the merge check (pk merge, pk gate merge-check) runs the e2e step")
+    tip = gate._branch_head(Path(root).resolve(), branch)
+    refusals, notes = trains.problems(Path(root).resolve(), task_id, trains.record_at(root, task_id, tip), tip,
+                                      strict=False)
+    for note in notes:  # 0.9.0: a train member still waiting for the members before it
+        gate._out(f"train: {note}")
     if remaining:
         gate._out(f"FAILED: merge {branch} into {MAIN} at {sha} conflicts in: {', '.join(remaining)}")
+        return 1
+    if refusals:
+        gate._out(f"FAILED: train {'; '.join(refusals)}")
         return 1
     print(f"OK: {branch} merges into {MAIN} at {sha} without conflicts")  # a checked branch name and a sha
     return 0

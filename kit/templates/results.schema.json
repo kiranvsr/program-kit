@@ -109,6 +109,42 @@
         "properties": {"path": {"type": "string", "minLength": 1}, "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}}
       }
     },
+    "gate_run": {
+      "type": "object",
+      "description": "optional (0.9.0): what the hand-back gate or gate train that ran this record's producer says of its run: the test step's scope and, for a train member, the train",
+      "required": ["kind"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {"enum": ["handback", "train"]},
+        "test_scope": {
+          "type": "object",
+          "description": "the test step: full (checks.yaml test), affected (test_scope.affected over the change) or none (no package changed); filter is the affected argv lists, base the main commit merged onto",
+          "required": ["mode", "reason", "filter", "base"],
+          "additionalProperties": false,
+          "properties": {
+            "mode": {"enum": ["full", "affected", "none"]},
+            "reason": {"type": "string"},
+            "filter": {"type": ["array", "null"], "items": {"type": "array", "items": {"type": "string"}}},
+            "base": {"type": ["string", "null"], "pattern": "^[0-9a-f]{40}$"}
+          }
+        },
+        "train": {
+          "type": "object",
+          "description": "a train member's record: the train's id, its members in merge order with their heads, this record's position (1-based), the main commit, and the tree object of main with every member merged in order, which the shared steps ran on",
+          "required": ["id", "members", "position", "main", "tree"],
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type": "string", "pattern": "^T-[0-9a-f]{12}$"},
+            "members": {"type": "array", "minItems": 2, "items": {
+              "type": "object", "required": ["task_id", "head"], "additionalProperties": false,
+              "properties": {"task_id": {"type": "string"}, "head": {"type": "string", "pattern": "^[0-9a-f]{40}$"}}}},
+            "position": {"type": "integer", "minimum": 1},
+            "main": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+            "tree": {"type": "string", "pattern": "^[0-9a-f]{40}$"}
+          }
+        }
+      }
+    },
     "children": {
       "type": "array",
       "description": "a gate record only: the child records it binds by digest, with each child's drift at the gate's head",

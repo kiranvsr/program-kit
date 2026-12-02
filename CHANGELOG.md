@@ -1,5 +1,36 @@
 # Changelog
 
+## Unreleased
+
+This release is about gate speed. A gate no longer has to run the whole test suite for a change that touches one package, and several small tasks can share one gate run.
+
+### Test only what a change can affect (opt-in)
+
+- **The affected-only test step.** With a `test_scope` section in `program/checks.yaml`, the hand-back gate runs your "affected" command instead of the whole suite: for pnpm, `pnpm -r --filter "...[{base}]" test`, where `{base}` is the main commit the gate merged the branch onto (a commit a remote lane has too, so `pk remote gate` behaves the same).
+- **The whole suite still runs when it should.** A change to a file under `full_when` (a lockfile, a workspace or root config, shared tooling, the kit), a task of a tier in `full_tiers` (full, by default) or an unknown base runs your `test` command as before. The merge check runs the whole suite too, unless you set `merge_check: scoped`.
+- **No package changed, no tests.** A change that touches nothing under `package_paths` runs no tests and says `step test: no package changed; nothing run`.
+- **Packages without a dependency edge.** `always` adds arguments (for example `--filter @scope/infra`) wherever the affected command has an element `{always}`, for a package whose tests read other packages' files.
+- **Said and recorded.** The gate prints `test scope:` lines, and the results record carries `gate_run.test_scope`: the mode, the filter it ran and the reason.
+- **Never mistaken for the full suite.** A producer's `reuse_gate_test` and the PLAN step's `plan_reuse_test` never take an affected run's result for the whole suite; the producer runs that command itself. The step-time scaling (`step_timeout.scale`) measures affected runs apart, so a short one never lowers the full suite's limit.
+
+### Gate trains
+
+- **Several tasks, one gate run.** `pk gate train ID1 ID2 ...` and `pk remote gate --train ID1 ID2 ...` build main with every member merged in order, run the build, compile check, test step and scans on that tree once (the affected tests over all the members' changes, or the whole suite if any member needs it), then each member's PLAN commands and producer.
+- **Refused early.** Every member must pass `pk merge check` alone and the members must merge in order, or the train stops before anything runs (for a lane, before anything is pushed).
+- **One record per member.** Each member's results record names the train, its members in order and the tree they were tested on (`gate_run.train`).
+- **Members merge in train order.** `pk merge` refuses a member until the members before it are merged as they were tested. `pk evidence accept` and `pk merge check` refuse only when that order can no longer hold (an earlier member merged at another head), so reviews can run side by side. A member whose branch had main merged in after the train is gated again alone.
+- **Failures name the way back.** If a shared step fails, no member gets a record, and the output prints each member's own gate command; if one member fails, the members before it keep their records.
+
+### Other changes you may notice
+
+- `pk gate` has a new action, `train`; `pk remote gate` has a new flag, `--train`.
+- Results records may carry a new optional field, `gate_run`. Records written before keep validating as before.
+- The controller's reading budget rose slightly (56.3 KB) for one new line in the execute playbook.
+
+### Turning it on
+
+Add a `test_scope` section to `program/checks.yaml` (`docs/DESIGN.md`, section 9.3). Trains need no setting, but every member's producer must use this kit (0.9.0 or later): merge main into an older branch first.
+
 ## 0.8.1
 
 A fix for projects whose checks read git history, for example a check that a file still matches the version a recorded build was made from.

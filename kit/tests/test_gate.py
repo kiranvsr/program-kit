@@ -1428,11 +1428,11 @@ class FixedMainTests(HandbackBase):
         return next(a for a in commands["gate"]._actions if isinstance(a, argparse._SubParsersAction)).choices
 
     def test_no_gate_function_or_subcommand_takes_a_main_branch(self):
-        for function in (gate.handback, gate.merge_check, gate.binding, rejudge.rejudge):
+        for function in (gate.handback, gate.train, gate.merge_check, gate.binding, rejudge.rejudge):
             self.assertNotIn("main", inspect.signature(function).parameters, function.__name__)
         actions = self.gate_actions()
         self.assertEqual(sorted(actions), ["binding", "claims", "handback", "merge-check", "outcome", "plants", "rejudge",
-                                          "validate"])
+                                          "train", "validate"])
         for name, parser in actions.items():
             options = {option for action in parser._actions for option in action.option_strings}
             self.assertEqual([o for o in options if o.startswith("--m")], [], name)

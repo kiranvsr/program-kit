@@ -1518,3 +1518,173 @@ class BeforePush(TwoHosts):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# --- 0.9.0: a gate train on one lane ------------------------------------------------------------------------
+
+T2 = "P0-M01-S01-T02"
+# The lane's `pk gate train` stand-in: it notes its arguments and each member's lane worktree head, then writes a
+# hand-made results record in each member's worktree, as a producer would, so the copy-back has something to bring.
+FAKE_TRAIN_GATE = """import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, os.path.join(os.getcwd(), "kit", "scripts"))
+import store
+
+at = sys.argv.index("train")
+ids = [arg for arg in sys.argv[at + 1:] if not arg.startswith("-")]
+seen = {"argv": sys.argv[sys.argv.index("gate"):], "heads": {}}
+empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+for task in ids:
+    wt = Path(".worktrees") / task.lower()
+    head = subprocess.run(["git", "-C", str(wt), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    seen["heads"][task] = head
+    row = {"builds": True, "killed": True, "kill_reason": "test failed", "test_output_sha256": empty,
+           "path": "calc.py", "find": "a + b", "replace": "a - b", "build_argv": ["true"], "test_argv": ["false"]}
+    store.record(wt, task, "results", {
+        "task_id": task, "head": head, "main": head, "merge_base": head, "produced_at": "2026-01-01T00:00:00Z",
+        "inputs": {"calc.py": empty}, "commands": [], "planted_bugs": [dict(row, id="made-up")],
+        "planted_bugs_all_killed": True, "all_commands_as_expected": True, "tree_unchanged_by_run": True,
+        "blocked_by": [], "deviations": []})
+Path(os.environ["TRAIN_SEEN"]).write_text(json.dumps(seen))
+print("fake train ran")
+sys.exit(int(os.environ.get("TRAIN_EXIT", "0")))
+"""
+
+
+class Trains(TwoHosts):
+    """`pk remote gate --train`: every member pushed in one push, one `pk gate train` on one lane, each member's
+    records brought back into its own worktree; members that do not merge in order are refused before any push."""
+
+    def setUp(self):
+        super().setUp()
+        (self.root / "fake_gate.py").write_text(FAKE_TRAIN_GATE)
+        self.write_section(wrap=["python3", "fake_gate.py"])
+        self.wt2 = self.root / ".worktrees" / T2.lower()
+        sh(self.root, "git", "worktree", "add", "-q", "-b", f"task/{T2}", str(self.wt2))
+        (self.wt2 / "second.py").write_text("VALUE = 2\n")
+        commit(self.wt2, "T2 work")
+        self.seen = self.base / "train-seen.json"
+        self.env["TRAIN_SEEN"] = str(self.seen)
+
+    def mirror_refs(self):
+        return sh(self.homes / "alpha-host" / "lanes" / "repo.git", "git", "for-each-ref")
+
+    def train(self, *extra, env=None):
+        return self.pk("gate", "--train", TASK, T2, "--host", "PK_A", "--lane", "big", *extra, env=env)
+
+    def test_one_lane_runs_one_train_and_each_member_gets_its_records_back(self):
+        result = self.train()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        seen = json.loads(self.seen.read_text())
+        self.assertEqual(seen["argv"], ["gate", "train", TASK, T2])
+        for task_id, wt in ((TASK, self.wt), (T2, self.wt2)):
+            head = sh(self.root, "git", "rev-parse", f"task/{task_id}").strip()
+            self.assertEqual(seen["heads"][task_id], head)
+            self.assertIn(f"copied back program/evidence/{task_id}/latest.json", result.stderr)
+            self.assertTrue((wt / "program" / "evidence" / task_id / "latest.json").is_file())
+        self.assertEqual(sum("gate train" in call for call in self.ssh_calls()), 1)
+        self.assertIn(f"refs/heads/task/{T2}", self.mirror_refs())
+        self.assert_no_destination(result)
+
+    def test_members_that_do_not_merge_in_order_are_refused_before_any_push(self):
+        (self.wt / "gone.txt").write_text("from T1\n")
+        commit(self.wt, "T1 edits gone.txt")
+        (self.wt2 / "gone.txt").write_text("from T2\n")
+        commit(self.wt2, "T2 edits gone.txt")
+        before = self.mirror_refs()
+        result = self.train()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("refused before any push: the members do not merge in order", result.stderr)
+        self.assertIn("gone.txt", result.stderr)
+        self.assertEqual((self.mirror_refs(), self.ssh_calls()), (before, []))
+        self.assertFalse(self.seen.exists())
+        self.assertEqual([p for p in sh(self.root, "git", "worktree", "list").splitlines() if "pk-trial-" in p], [])
+
+    def test_a_member_that_conflicts_with_main_is_refused_before_any_push(self):
+        (self.wt2 / "gone.txt").write_text("from T2\n")
+        commit(self.wt2, "T2 edits gone.txt")
+        (self.root / "gone.txt").write_text("from main\n")
+        commit(self.root, "main edits gone.txt")
+        result = self.train()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(f"task/{T2} does not pass pk merge check alone", result.stderr)
+        self.assertEqual(self.ssh_calls(), [])
+
+    def test_a_failed_train_names_each_members_remote_regate(self):
+        result = self.train(env={**self.env, "TRAIN_EXIT": "1"})
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        for task_id in (TASK, T2):
+            self.assertNotIn(f"re-gate {task_id} alone: pk remote gate {task_id}", result.stderr)  # both came back
+        for wt in (self.wt, self.wt2):
+            sh(wt, "git", "clean", "-fdq")  # the records that came back, uncommitted
+        (self.root / "fake_gate.py").write_text(FAKE_TRAIN_GATE.replace("store.record(", "(lambda *a, **k: None)("))
+        self.write_section(wrap=["python3", "fake_gate.py"])
+        result = self.train(env={**self.env, "TRAIN_EXIT": "1"})
+        for task_id in (TASK, T2):
+            self.assertIn(f"re-gate {task_id} alone: pk remote gate {task_id}", result.stderr)
+
+    def test_main_without_trains_in_its_kit_is_refused_before_any_push(self):
+        sh(self.root, "git", "rm", "-q", "kit/scripts/trains.py")
+        sh(self.root, "git", "commit", "-q", "-m", "an older kit")
+        result = self.train()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("main's kit has no gate trains", result.stderr)
+        self.assertEqual(self.ssh_calls(), [])
+
+    def test_a_dry_run_names_every_member_and_pushes_nothing(self):
+        before = self.mirror_refs()
+        result = self.train("--dry-run")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(f"gate train {TASK} {T2}", result.stdout)
+        self.assertIn(f"refs/heads/task/{T2}", result.stdout)
+        self.assertEqual(self.mirror_refs(), before)
+
+
+class ScopedGateOnALane(RemoteBase):
+    """0.9.0: the affected-only test step on a lane: `{base}` is the pushed main, which the lane resolves, and
+    the record that comes back names the mode, the filter and the reason."""
+
+    def setUp(self):
+        super().setUp()
+        from test_gate import CALC_TEST, PLAN, PRODUCE, REVIEW
+        from test_tiers import FULL_PATHS, status_record
+
+        for name, script in (("fake-scan", "exit 0"), ("scoped-test", 'echo "$@" >> "$SCOPED_LOG"')):
+            (self.bin / name).write_text(f"#!/bin/sh\n{script}\n")
+            (self.bin / name).chmod(0o755)
+        (self.root / "test_calc.py").write_text(CALC_TEST)
+        shutil.copytree(KIT / "templates", self.root / "kit" / "templates")  # the record schemas the gate reads
+        task = self.root / "program" / "tasks" / TASK
+        task.mkdir(parents=True)
+        (task / "SPEC.md").write_text("# Spec\n\nTier: standard\n")
+        (task / "PLAN.md").write_text(PLAN)
+        (task / "review.md").write_text(REVIEW)
+        (self.root / "program" / "status").mkdir()
+        (self.root / "program" / "status" / f"{TASK}.json").write_text(
+            json.dumps(status_record(TASK, tier="standard")))
+        scope = {"mode": "affected", "affected": [["scoped-test", "--filter", "...[{base}]", "test"]],
+                 "package_paths": ["calc.py"]}
+        write_yaml(self.root / "program" / "checks.yaml", checks_data(
+            remote=section(self.machine, setup=[]), tiers=FULL_PATHS, test_scope=scope, scan=[["fake-scan"]]))
+        commit(self.root, "dispatch")
+        sh(self.wt, "git", "merge", "-q", "main")
+        (self.wt / "program" / "evidence" / TASK).mkdir(parents=True)
+        (self.wt / "program" / "evidence" / TASK / "produce.py").write_text(PRODUCE)
+        commit(self.wt, "producer")
+        self.scoped = self.base / "scoped.log"
+        self.env.update(PK_SCRIPTS=str(KIT / "scripts"), SCOPED_LOG=str(self.scoped))
+
+    def test_the_lane_runs_the_affected_command_on_the_pushed_main(self):
+        main = sh(self.root, "git", "rev-parse", "main").strip()
+        result = self.pk("gate", TASK, "--lane", "lane1")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.scoped.read_text().split(), ["--filter", f"...[{main}]", "test"])
+        self.assertIn("test scope: affected", result.stdout)
+        import store
+        record = store.load_latest(self.wt, TASK, "results")[1]
+        self.assertEqual((record["gate_run"]["test_scope"]["mode"], record["gate_run"]["test_scope"]["base"]),
+                         ("affected", main))
