@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.9.0
 
 This release is about gate speed. A gate no longer has to run the whole test suite for a change that touches one package, and several small tasks can share one gate run.
 
@@ -30,6 +30,10 @@ This release is about gate speed. A gate no longer has to run the whole test sui
 ### Turning it on
 
 Add a `test_scope` section to `program/checks.yaml` (`docs/DESIGN.md`, section 9.3). Trains need no setting, but every member's producer must use this kit (0.9.0 or later): merge main into an older branch first.
+
+### Upgrading from 0.8.1
+`sh install.sh /path/to/your-repo --upgrade`. Nothing in `program/` has to change: without a `test_scope` section the test step runs the full `test` command as before, and trains are used only when asked for (`pk gate train`, `pk remote gate --train`).
+
 
 ## 0.8.1
 
