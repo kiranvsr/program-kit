@@ -173,3 +173,18 @@ def one_line(text: str, what: str, limit: int = 0) -> str:
     if limit and len(text) > limit:
         raise KitError(f"{what} is {len(text)} characters; keep it under {limit}")
     return text
+
+
+def close_adhoc(root: Path, task_id: str, today: str) -> bool:
+    """Set the tracking of ad-hoc task `task_id` to closed, keeping its note, and write the state; False (nothing
+    written) when the state lists no such task or it is closed already. Called when `pk merge` lands the task (0.9.1,
+    R1559), so its tracking does not stay queued after the work is done."""
+    if not ADHOC_ID.match(task_id) or not (Path(root) / STATE_FILE).is_file():
+        return False
+    state = load(root)
+    item = next((entry for entry in state["adhoc"] if entry["id"] == task_id), None)
+    if item is None or item["state"] == "closed":
+        return False
+    item["state"], item["updated"] = "closed", today
+    save(root, state)
+    return True

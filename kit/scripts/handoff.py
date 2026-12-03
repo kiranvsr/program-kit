@@ -27,7 +27,9 @@ add, after the kit's), it counts the done tasks by tier, lists a
 parked task with the decision it waits on, and it shows the open follow-ups that are
 not deferred by a tag (newest first, counted, at most FOLLOWUPS_SHOWN), the newest RULINGS_SHOWN rulings on one
 line each with the next free number, the newest ADHOC_CLOSED_SHOWN closed ad-hoc tasks and the agents past
-the fresh-agent threshold of the cost log. When `program/ledger.yaml` exists an Interview section follows the Now
+the fresh-agent threshold of the cost log (from 0.9.1, R1557: only those of open tasks, newest first, at most
+FLAGGED_SHOWN, and one line counting the rest; `pk cost report` keeps the full list). From 0.9.1 (R1559) the Now list
+leaves out an ad-hoc task whose status record is done or merged, even when its tracking was never closed. When `program/ledger.yaml` exists an Interview section follows the Now
 list: the stage `pk interview next` names, its topics closed and open, the blocking questions unanswered and the
 assumptions unconfirmed, so a takeover during discovery needs no other command. History is never copied in: it
 lives in `program/rulings.md`.
@@ -67,6 +69,8 @@ RULINGS_SHOWN = 15
 RULING_CHARS = 240
 FOLLOWUPS_SHOWN = 30
 ADHOC_CLOSED_SHOWN = 10
+FLAGGED_SHOWN = 10  # agents past the fresh-agent threshold, of open tasks only (0.9.1, R1557)
+FINISHED = ("done", "merged")
 
 
 def _line(text: str) -> str:
@@ -122,6 +126,33 @@ def _followup_lines(state: dict) -> tuple[str, list[str]]:
     return _line(heading) + ")", lines
 
 
+def _open_task(task: str, by_id: dict, in_register: set[str], adhoc: dict) -> bool:
+    """Whether `task` is still open: a register task whose status is not finished (no record: not started), an ad-hoc
+    task whose status record is not done or merged and whose tracking is not closed, or any other task with a status
+    record in flight. A cost line's item (research, operations) or an unknown name is not an open task."""
+    record = by_id.get(task)
+    if record is None and task not in in_register and task not in adhoc:
+        return False
+    status = record["status"] if record else "not_started"
+    if status in status_module.TERMINAL:  # done, merged, adopted
+        return False
+    return not (task in adhoc and adhoc[task]["state"] == "closed")
+
+
+def _flagged_lines(root: Path, by_id: dict, in_register: set[str], adhoc: dict) -> list[str]:
+    """The agents past the fresh-agent threshold whose task is open, newest first, at most FLAGGED_SHOWN, then one
+    line counting the rest (0.9.1, R1557: the full list is `pk cost report`'s, and grew without end here)."""
+    rows = cost_module.flagged_newest(root)
+    shown = [_line(line) for task, line in rows if _open_task(task, by_id, in_register, adhoc)]
+    finished = len(rows) - len(shown)
+    lines = shown[:FLAGGED_SHOWN]
+    if len(shown) > FLAGGED_SHOWN:
+        lines.append(f"{len(shown) - FLAGGED_SHOWN} more agents of open tasks: see `pk cost report`")
+    if finished:
+        lines.append(f"{finished} earlier agents of finished tasks: see `pk cost report`")
+    return lines
+
+
 def _bullets(items: list[str]) -> list[str]:
     return [f"- {item}" for item in items] or ["- none"]
 
@@ -155,6 +186,7 @@ def render(root: Path, main: str = "main") -> str:
     for record in records:
         counts[record["status"]] = counts.get(record["status"], 0) + 1
     unregistered: list[str] = []
+    in_register: set[str] = set()
     if (root / "program" / "register.yaml").exists():
         try:  # a hand-edited register of the wrong shape must be one error line, never a traceback
             in_register = {task_id for task_id, _ in trace_module._register_tasks(register_module.load(root))}
@@ -183,6 +215,8 @@ def render(root: Path, main: str = "main") -> str:
             if item["state"] != wanted:
                 continue
             record = by_id.get(item["id"])
+            if record and record["status"] in FINISHED:  # 0.9.1 (R1559): done or merged, though tracking stayed open
+                continue
             held = f"; status {record['status']}, tier {_tier(record)}" if record else ""
             now.append(_line(f"{item['id']} {item['title']} (ad hoc, {wanted}{held}): {item['note'] or '(no note)'}"))
     now += _round_lines(root)
@@ -218,7 +252,7 @@ def render(root: Path, main: str = "main") -> str:
                 for c in change_module.open_requests(root)]
     followups_heading, followups = _followup_lines(state)
     rulings_heading, ruling_lines = _ruling_lines(root)
-    over = [_line(line) for line in cost_module.flagged_lines(root)]
+    over = _flagged_lines(root, by_id, in_register, adhoc)
     interview_lines = _interview_lines(root)
     try:
         missing = len(cost_module.missing_lines(root))  # opt-in: 0 without cost.check_since

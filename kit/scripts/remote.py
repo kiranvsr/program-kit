@@ -73,7 +73,9 @@ names. On each host, under `dir`:
 - After a gate step, `latest.json` and the new `results/` and `plants/` records of the task come back into the local
   task worktree; after a plants step only the new plants record files (never `latest.json`), which
   `pk gate plants --adopt` then lists in the local pointer. Only regular files under record names come back (for
-  `run`, the `--get` paths). The controller commits them on the task branch as after a local run.
+  `run`, the `--get` paths). The controller commits them on the task branch as after a local run. From 0.9.1 (R1558)
+  `run` also lists the new untracked files under `program/evidence/` in its worktree that no `--get` path brought
+  back, one `not copied back:` line each with the `--get` that would; it copies nothing more.
 - Kept logs (0.7.6, KF-77). A failing gate step on a lane keeps its full output in the lane checkout's git dir,
   `<dir>/<lane>/.git/pk-logs/<ID>/<stamp>-<step>.log`, with a digest of its failure lines beside it (`keptlogs`;
   the stamp is set by the runner as PK_LOG_STAMP). After a failed gate step the digest comes back to this checkout's
@@ -1748,6 +1750,17 @@ def _under(rel: str, gets: list[str]) -> bool:
     return ".." not in rel.split("/") and any(rel == g or rel.startswith(g.rstrip("/") + "/") for g in gets)
 
 
+def _left_evidence(settings: dict, where: str, shipped: list[str], gets: list[str]) -> list[str]:
+    """The new untracked files under `program/evidence/` in a run's worktree on the lane that no `--get` path covers
+    (0.9.1, R1558: a run's results record stayed on the lane unseen). One ssh call; [] when the listing fails."""
+    proc = _remote(settings, f"cd {_q(where)} || exit 3\n"
+                             "git ls-files -z -o --exclude-standard -- program/evidence", capture=True)
+    if proc.returncode != 0:
+        return []
+    found = [item for item in proc.stdout.decode("utf-8", "replace").split("\0") if item]
+    return sorted(rel for rel in found if rel not in shipped and not _under(rel, gets))
+
+
 def _worktree_kit_version(wt: Path, shipped: list[str], deleted: list[str], head: str) -> str | None:
     """The kit/VERSION of the run tree `pk remote run` makes: HEAD's, unless the shipped changes change or delete it."""
     if KIT_VERSION in deleted:
@@ -1822,8 +1835,10 @@ def cmd_run(args) -> int:
     _push(wt, settings, refspecs)
     _say(f"{owner} on {_label(settings)}:{lane} at {head[:12]}: {shlex.join(command)}")
     proc = _remote(settings, script, stdin=data)
+    where = f"{settings['base']}/{lane}/.worktrees/{name}"
+    for rel in _left_evidence(settings, where, shipped, gets):  # 0.9.1 (R1558): said, never copied unasked
+        _say(f"not copied back: {gate._show(rel)} (pk remote run --get {shlex.quote(rel)} brings it back)")
     if gets:
-        where = f"{settings['base']}/{lane}/.worktrees/{name}"
         listing = ("for p in " + " ".join(_q(g) for g in gets)
                    + "; do if [ -e \"$p\" ]; then find \"$p\" -type f -print0; fi; done")
         found = _fetch_files(settings, where, listing, (f"{settings['base']}/{lane}", name))

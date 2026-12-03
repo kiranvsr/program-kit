@@ -1,9 +1,11 @@
 import _paths  # noqa: F401  (must come first: puts kit/scripts/ on sys.path)
+import json
 import shutil
 import unittest
 from pathlib import Path
 from unittest import mock
 
+import cost
 import handoff
 import worktree
 from common import KitError, read_json, write_json, write_yaml
@@ -200,6 +202,69 @@ class RenderTests(HandoffBase):
         with self.assertRaises(KitError) as caught:
             handoff.render(self.root)
         self.assertIn("program/register.yaml is malformed", str(caught.exception))
+
+
+class FlaggedAgentTests(HandoffBase):
+    """0.9.1 (R1557): the hand-off lists the agents past the fresh-agent threshold of open tasks only, newest first,
+    at most FLAGGED_SHOWN, and counts the rest; `pk cost report` keeps the full list. The cost lines are shaped as
+    the programme this came from writes `program/costs.jsonl` (sorted keys, one agent id per session)."""
+
+    def put_costs(self, *rows):
+        lines = [json.dumps({"agent": agent, "at": f"2026-12-0{1 + n // 50}T{n % 24:02d}:00:00Z", "model": "model-a",
+                             "resume": False, "role": "implementer", "seconds": 600, "task": task,
+                             "tokens": tokens, "tool_calls": 40}, sort_keys=True)
+                 for n, (task, agent, tokens) in enumerate(rows)]
+        (self.root / "program" / "costs.jsonl").write_text("\n".join(lines) + "\n")
+
+    def flagged_section(self):
+        block = handoff.render(self.root)
+        return block.split("#### Agents past the fresh-agent threshold\n", 1)[1].split("\n\n", 1)[0].splitlines()
+
+    def test_only_agents_of_open_tasks_are_listed_newest_first_capped_and_the_rest_counted(self):
+        open_adhoc = [f"AH-{n:04d}" for n in range(4, 17)]  # 13 open ad-hoc tasks: more than FLAGGED_SHOWN
+        self.put_state(adhoc=[{"id": "AH-0001", "title": "done, tracking never closed", "state": "queued"},
+                              {"id": "AH-0002", "title": "open, no status yet", "state": "progress"},
+                              {"id": "AH-0003", "title": "closed", "state": "closed"},
+                              *({"id": task, "title": "open", "state": "progress"} for task in open_adhoc)])
+        self.put_status(T1, "done")
+        self.put_status(T2, "in_progress")
+        self.put_status("AH-0001", "done")
+        self.put_status("AH-0003", "in_progress")  # tracking closed: not open
+        self.put_costs((T2, "impl-t2", 500_000), (T1, "impl-t1", 500_000), ("AH-0001", "a1", 450_000),
+                       ("AH-0003", "a3", 450_000), ("RI-07", "research", 450_000),  # an item: no task, not open
+                       *((task, f"a-{task}", 410_000) for task in open_adhoc),
+                       ("AH-0002", "a2", 401_000), (T2, "qa-t2", 100), ("AH-0002", "a2", 1))  # AH-0002 newest
+        lines = self.flagged_section()
+        shown = [line.split(" ", 2)[1] for line in lines[:handoff.FLAGGED_SHOWN]]
+        self.assertEqual(shown[0], "AH-0002")  # its agent's newest line is the log's last
+        self.assertEqual(shown[1:], list(reversed(open_adhoc))[:handoff.FLAGGED_SHOWN - 1])
+        self.assertEqual(lines[handoff.FLAGGED_SHOWN:],
+                         ["- 5 more agents of open tasks: see `pk cost report`",
+                          "- 4 earlier agents of finished tasks: see `pk cost report`"])
+        for gone in (T1, "AH-0001 ", "AH-0003", "RI-07"):
+            self.assertFalse(any(gone in line for line in lines[:handoff.FLAGGED_SHOWN]), gone)
+        self.assertEqual(len(cost.flagged_lines(self.root)), 19)  # the report's list is whole
+
+    def test_open_register_tasks_are_listed_and_a_log_of_finished_ones_is_one_line(self):
+        self.put_status(T1, "done")
+        self.put_costs((T1, "impl-t1", 500_000))
+        self.assertEqual(self.flagged_section(), ["- 1 earlier agents of finished tasks: see `pk cost report`"])
+        self.put_status(T1, "review")
+        self.assertEqual(len(self.flagged_section()), 1)
+        self.assertTrue(self.flagged_section()[0].startswith(f"- {T1} impl-t1 (model-a): 500000 tokens"))
+
+    def test_the_now_list_leaves_out_an_ad_hoc_task_whose_status_is_done_or_merged(self):
+        self.put_state(adhoc=[{"id": "AH-0001", "title": "finished", "state": "queued"},
+                              {"id": "AH-0002", "title": "landed light", "state": "progress"},
+                              {"id": "AH-0003", "title": "still going", "state": "queued"}])
+        self.put_status("AH-0001", "done")
+        self.put_status("AH-0002", "merged")
+        path = self.root / "program" / "status" / "AH-0002.json"
+        write_json(path, dict(read_json(path), tier="light", note="inspected at abc"))
+        now = handoff.render(self.root).split("#### Now\n", 1)[1].split("\n\n", 1)[0]
+        self.assertNotIn("AH-0001", now)
+        self.assertNotIn("AH-0002", now)
+        self.assertIn("AH-0003 still going (ad hoc, queued)", now)
 
 
 class InterviewSectionTests(HandoffBase):

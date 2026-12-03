@@ -251,6 +251,29 @@ class Run(RemoteBase):
         failed = self.pk("run", "--lane", "lane2", "suite", "--", PY, "-c", "raise SystemExit(5)", cwd=self.wt)
         self.assertEqual(failed.returncode, 5, failed.stderr)
 
+    def test_a_run_names_new_evidence_it_left_on_the_lane_and_the_get_that_brings_it_back(self):
+        # 0.9.1 (R1558): a 3.4 h producer run's results record stayed on the lane because --get was not given
+        (self.wt / "program" / "evidence" / TASK).mkdir(parents=True)
+        (self.wt / "program" / "evidence" / TASK / "shipped.txt").write_text("from here\n")  # untracked, shipped
+        write = ("import os; d = 'program/evidence/" + TASK + "/results'; os.makedirs(d, exist_ok=True); "
+                 "open(d + '/rec.json', 'w').write('{}'); open('program/evidence/" + TASK + "/latest.json', 'w')"
+                 ".write('{}'); open('elsewhere.txt', 'w').write('x')")
+        result = self.pk("run", "--lane", "lane1", "producer", "--", PY, "-c", write, cwd=self.wt)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        said = [line for line in result.stderr.splitlines() if "not copied back" in line]
+        self.assertEqual(said, [
+            f"remote: not copied back: program/evidence/{TASK}/latest.json "
+            f"(pk remote run --get program/evidence/{TASK}/latest.json brings it back)",
+            f"remote: not copied back: program/evidence/{TASK}/results/rec.json "
+            f"(pk remote run --get program/evidence/{TASK}/results/rec.json brings it back)"])
+        self.assertFalse((self.wt / "program" / "evidence" / TASK / "results").exists())  # nothing more copied
+        got = self.pk("run", "--lane", "lane1", "--get", f"program/evidence/{TASK}/results", "producer", "--", PY,
+                      "-c", write, cwd=self.wt)
+        self.assertEqual(got.returncode, 0, got.stderr)
+        self.assertIn(f"latest.json (pk remote run --get", got.stderr)
+        self.assertNotIn("results/rec.json (pk remote run", got.stderr)
+        self.assertTrue((self.wt / "program" / "evidence" / TASK / "results" / "rec.json").is_file())
+
     def test_status_shows_each_lane_and_its_lock(self):
         (self.machine / "lane2" / ".git" / "pk-heavy.lock").mkdir()
         (self.machine / "lane2" / ".git" / "pk-heavy.lock" / "owner").write_text(

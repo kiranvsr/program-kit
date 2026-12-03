@@ -11,7 +11,8 @@ so its resumes add up), model, tokens, tool calls, seconds and whether the run r
 is required: every dispatch names the model it ran on. Earlier lines are never rewritten. `totals` sums per task;
 `flagged` names each agent of a task that has passed the fresh-agent threshold (TOKEN_THRESHOLD tokens in all,
 or RESUME_THRESHOLD resumes): past it the controller stops resuming that agent and starts a fresh one with a
-tight fix brief, because an agent that has read that much re-reads it on every turn.
+tight fix brief, because an agent that has read that much re-reads it on every turn. `pk cost report` lists every
+flagged agent; from 0.9.1 (R1557) the hand-off lists only those of open tasks, newest first (`flagged_newest`).
 
 An adopted programme's imported lines (0.7.0, `pk adopt`) carry every key above and `imported: true`. A line whose
 task was neither a register task nor an ad-hoc task before adoption also keeps its old name with `legacy_task: true`.
@@ -299,8 +300,17 @@ def _flag_line(row: dict) -> str:
 
 
 def flagged_lines(root: Path) -> list[str]:
-    """The flagged agents at the default threshold, one line each (what the hand-off shows)."""
+    """The flagged agents at the default threshold, one line each, in first-seen order (the dashboard's list)."""
     return [_flag_line(row) for row in flagged(read(root))]
+
+
+def flagged_newest(root: Path) -> list[tuple[str, str]]:
+    """(task, line) of each flagged agent at the default threshold, the agent with the newest cost line first (0.9.1:
+    the hand-off shows only those of open tasks, R1557)."""
+    records = read(root)
+    last = {(record["task"], record["agent"]): index for index, record in enumerate(records)}
+    rows = sorted(flagged(records), key=lambda row: last[(row["task"], row["agent"])], reverse=True)
+    return [(row["task"], _flag_line(row)) for row in rows]
 
 
 # --- command -----------------------------------------------------------------

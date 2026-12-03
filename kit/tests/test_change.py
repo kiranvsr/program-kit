@@ -278,6 +278,36 @@ class ApproveTests(ChangeBase):
         self.assertEqual(self.section(cr_id, "Approval"), "")
 
 
+class PlaceholderTests(ChangeBase):
+    """0.9.1 (R1546, R1550): a section holding only one parenthesised line is a placeholder, not a value."""
+
+    def put(self, cr_id, name, body):
+        self.path(cr_id).write_text(change._replace(self.text(cr_id), name, body, cr_id), encoding="utf-8")
+
+    def test_a_parenthesised_placeholder_in_approval_or_applied_counts_as_empty(self):
+        cr_id = self.make()
+        change.impact(self.root, cr_id, ["REQ-001"])
+        self.put(cr_id, "Approval", "(pending: the user)")
+        self.put(cr_id, "Applied", "(not applied: draft)")
+        self.assertEqual(change.open_requests(self.root), [{"id": cr_id, "title": "add export", "approved": False}])
+        with self.assertRaisesRegex(KitError, "is not approved"):
+            change.apply(self.root, cr_id, "amended SPEC")
+        change.approve(self.root, cr_id, "Grace")  # the placeholder is replaced, not refused as an approval
+        self.assertRegex(self.section(cr_id, "Approval"), r"\A\d{4}-\d{2}-\d{2}: Grace\Z")
+        change.apply(self.root, cr_id, "amended SPEC")  # not "already applied"
+        self.assertRegex(self.section(cr_id, "Applied"), r"\A\d{4}-\d{2}-\d{2}: amended SPEC\Z")
+        self.assertEqual(change.open_requests(self.root), [])
+
+    def test_real_text_still_counts_as_filled(self):
+        for body in ("2026-11-30: the user (by chat)", "(a) and (b)", "(pending)\nsigned below"):
+            with self.subTest(body=body):
+                cr_id = self.make()
+                change.impact(self.root, cr_id, ["REQ-001"])
+                self.put(cr_id, "Approval", body)
+                with self.assertRaisesRegex(KitError, "already approved"):
+                    change.approve(self.root, cr_id, "Grace")
+
+
 class ApplyTests(ChangeBase):
     def test_apply_refuses_without_approval(self):
         cr_id = self.make()

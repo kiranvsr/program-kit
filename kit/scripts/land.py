@@ -546,6 +546,12 @@ def merge(root: Path, task_id: str, inspected: str | None = None, round_name: st
             lines.append(f"{task_id}: merged (light tier: no QA, nothing evidenced)")
         except KitError as exc:
             problems.append(f"status: {exc}")
+    try:  # 0.9.1 (R1559): a finished ad-hoc task's tracking closes here, keeping its note
+        if status_module.read(root, task_id)["status"] in ("done", "merged") \
+                and ctlstate.close_adhoc(root, task_id, utc_now()[:10]):
+            lines.append(f"{task_id}: ad-hoc tracking closed")
+    except KitError as exc:
+        problems.append(f"ad-hoc tracking: {exc}")
     for gate_id in _gates_naming(root, task_id):
         try:
             gate._write_claims(root, gate_id)

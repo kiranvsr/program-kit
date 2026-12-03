@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.9.1
+
+Four fixes found while running a programme: a hand-off that grew on every pass, ad-hoc tasks that stayed "queued" after they were finished, change requests whose placeholder text read as an approval, and evidence a remote run left behind without a word.
+
+- **The hand-off's list of agents past the fresh-agent threshold now shrinks** (R1557). It listed every agent ever flagged, which in one programme was 24 KB of a 60 KB budget and pushed the hand-off over budget on every pass. It now lists only the agents of tasks that are still open (a register task that is not done, or an ad-hoc task that is not done or merged and not closed), newest first, at most 10, and one line counts the rest: "N earlier agents of finished tasks: see `pk cost report`". `pk cost report` still lists every one.
+- **A finished ad-hoc task's tracking closes by itself** (R1559). `pk evidence accept --done` (in the main checkout's controller state, which the controller commits with its next bookkeeping) and `pk merge` now set the task's ad-hoc tracking to closed, keeping its note. The hand-off's Now list also leaves out an ad-hoc task whose status is done or merged, so tasks finished before this release drop out without a hand edit.
+- **A placeholder is not an approval** (R1546, R1550). A change request whose Approval section held only "(pending: the user)" counted as approved, and one whose Applied section held only "(not applied: draft)" made `pk change apply` say "already applied". A section whose only content is one line in parentheses now counts as empty, as a blank one does; any other text counts as before.
+- **`pk remote run` names the evidence it leaves on the lane** (R1558). A long producer run's results record stayed on the lane because `--get` was not given. After a run, one `not copied back:` line names each new untracked file under `program/evidence/` that no `--get` path brought back, with the `--get` that would. Nothing else changes: nothing more is copied.
+
+### Upgrading from 0.9.0
+`sh install.sh /path/to/your-repo --upgrade`. Nothing in `program/` has to change. Run `pk handoff update` once so the hand-off drops the agents of finished tasks; ad-hoc tasks already finished but still tracked as queued leave the Now list at once and can be closed with `pk adhoc set <ID> closed` when you like.
+
 ## 0.9.0
 
 This release is about gate speed. A gate no longer has to run the whole test suite for a change that touches one package, and several small tasks can share one gate run.

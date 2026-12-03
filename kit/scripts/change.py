@@ -7,7 +7,8 @@ one from `kit/templates/change_request.md`; `impact` records what the change rea
 traceability matrix) and is refused once the request is approved, so the impact the approver saw
 cannot change afterwards; `approve` fills Approval; `apply` records the register change, checks
 the matrix again and fills Applied. Sections are found by their `## ` headings, so a value that
-would start a heading line is refused.
+would start a heading line is refused. From 0.9.1 (R1546, R1550) an Impact, Approval or Applied section that holds
+only one parenthesised line, such as "(pending: the user)", counts as empty, as a blank one does.
 
 A change request never edits a done task's evidence or acceptance: nothing here writes there.
 Done tasks affected by a change get a follow-up task in the register instead.
@@ -68,6 +69,26 @@ def section(text: str, name: str, label: str = "change request") -> str:
     """The stripped body of section `name` of change request `text`."""
     _, heading_end, end = _spans(text, label)[name]
     return text[heading_end:end].strip()
+
+
+def _placeholder(body: str) -> bool:
+    """Whether `body` is one line wrapped whole in one pair of parentheses: "(pending: the user)" is, "(a) and (b)" is
+    not."""
+    if "\n" in body or not (body.startswith("(") and body.endswith(")")):
+        return False
+    depth = 0
+    for index, char in enumerate(body):
+        depth += 1 if char == "(" else -1 if char == ")" else 0
+        if depth == 0 and index < len(body) - 1:
+            return False
+    return depth == 0
+
+
+def filled(text: str, name: str, label: str = "change request") -> str:
+    """The body of section `name`, or "" when it holds only whitespace or one parenthesised placeholder line such as
+    "(pending: the user)" or "(not applied: draft)" (0.9.1, R1546, R1550). Any other text counts as filled."""
+    body = section(text, name, label)
+    return "" if _placeholder(body) else body
 
 
 def _replace(text: str, name: str, body: str, label: str) -> str:
@@ -152,7 +173,7 @@ def impact(root: Path, cr_id: str, ids: list[str]) -> dict:
     Refused once Approval is filled: the impact the approver saw must not change afterwards.
     """
     path, text = _read(root, cr_id)
-    if section(text, "Approval", cr_id):
+    if filled(text, "Approval", cr_id):
         raise KitError(f"{cr_id} is already approved; its impact can no longer change")
     if not ids:
         raise KitError("impact needs at least one ID")
@@ -178,9 +199,9 @@ def approve(root: Path, cr_id: str, by: str) -> None:
     """Fill Approval with today's date and `by`. Needs an Impact, and an empty Approval."""
     by = _text("approver", by)
     path, text = _read(root, cr_id)
-    if section(text, "Approval", cr_id):
+    if filled(text, "Approval", cr_id):
         raise KitError(f"{cr_id} is already approved")
-    if not section(text, "Impact", cr_id):
+    if not filled(text, "Impact", cr_id):
         raise KitError(f"{cr_id} has no impact yet; run: pk change impact {cr_id} ID...")
     write_text(path, _replace(text, "Approval", f"{utc_now()[:10]}: {by}", cr_id))
 
@@ -207,9 +228,9 @@ def apply(root: Path, cr_id: str, note: str, sync: bool = True) -> list[str]:
 
     note = _text("note", note)
     path, text = _read(root, cr_id)
-    if section(text, "Applied", cr_id):
+    if filled(text, "Applied", cr_id):
         raise KitError(f"{cr_id} is already applied")
-    if not section(text, "Approval", cr_id):
+    if not filled(text, "Approval", cr_id):
         raise KitError(f"{cr_id} is not approved; apply needs an Approval")
     invalid = register_module.problems_in(root)
     if invalid:
@@ -261,10 +282,10 @@ def open_requests(root: Path) -> list[dict]:
     for number, name in sorted((n, p.name) for p in folder.iterdir() if (n := _number(p.name)) is not None):
         cr_id = name[:-3]
         _, text = _read(root, cr_id)
-        if not section(text, "Applied", cr_id):
+        if not filled(text, "Applied", cr_id):
             title = section(text, "Change", cr_id).splitlines()
             found.append({"id": cr_id, "title": title[0] if title else "",
-                          "approved": bool(section(text, "Approval", cr_id))})
+                          "approved": bool(filled(text, "Approval", cr_id))})
     return found
 
 

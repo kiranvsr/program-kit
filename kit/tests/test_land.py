@@ -419,6 +419,74 @@ class SignalKillTests(unittest.TestCase):
 
 
 @skip_unless_slow()
+class AdHocTrackingTests(LandBase):
+    """0.9.1 (R1559): a finished ad-hoc task's tracking closes at `pk merge`, never earlier: `pk evidence accept --done`
+    runs in the task worktree and writes nothing in the main checkout (it would race the controller)."""
+    AH = "AH-0001"
+
+    def adhoc_branch(self):
+        """A standard-tier ad-hoc task, tracked as queued with a note, its branch evidenced and in review; its
+        worktree."""
+        self.write_checks(tiers=FULL_PATHS)
+        state = read_json(self.root / "program" / "controller-state.json")
+        state["adhoc"] = [{"id": self.AH, "title": "a chore", "state": "queued", "note": "keep this note"}]
+        write_json(self.root / "program" / "controller-state.json", state)
+        for name, text in (("SPEC.md", STANDARD_SPEC), ("PLAN.md", PLAN), ("review.md", REVIEW)):
+            put(self.root, f"program/tasks/{self.AH}/{name}", text)
+        write_json(self.root / "program" / "status" / f"{self.AH}.json", status_record(self.AH, tier="standard"))
+        commit(self.root, "dispatch the ad-hoc task")
+        wt = self.root / ".worktrees" / self.AH.lower()
+        sh(self.root, "git", "worktree", "add", "-q", "-b", f"task/{self.AH}", str(wt))
+        put(wt, "chore.py", "VALUE = 1\n")
+        put(wt, f"program/evidence/{self.AH}/produce.py", PRODUCE.replace(TASK, self.AH))
+        commit(wt, "chore work")
+        self.evidenced(wt, self.AH)
+        return wt
+
+    def tracking(self, where=None):
+        return read_json((where or self.root) / "program" / "controller-state.json")["adhoc"][0]
+
+    def test_pk_merge_closes_the_tracking_of_a_merged_ad_hoc_task_and_keeps_its_note(self):
+        wt = self.adhoc_branch()
+        self.qa_accepts(wt, self.AH)
+        self.assertEqual(self.tracking()["state"], "queued")  # QA's accept without --done leaves it
+        code, out, err = self.pk("merge", self.AH)
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertIn(f"{self.AH}: ad-hoc tracking closed", out)
+        self.assertEqual((self.tracking()["state"], self.tracking()["note"]), ("closed", "keep this note"))
+        self.assertEqual(sh(self.root, "git", "status", "--porcelain").strip(), "")  # committed with the bookkeeping
+        handoff_text = (self.root / "program" / "HANDOFF.md").read_text()
+        now = handoff_text.split("#### Now", 1)[1].split("####", 1)[0]
+        self.assertNotIn(self.AH, now)
+
+    def test_accept_done_leaves_the_tracking_alone_and_pk_merge_closes_it(self):
+        wt = self.adhoc_branch()
+        entry, record = store.load_latest(wt, self.AH, "results")
+        scratch = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, scratch, True)
+        accepted = scratch / "acceptance.json"
+        accepted.write_text(__import__("json").dumps({
+            "task_id": self.AH, "decision": "accepted_development", "evidence_sha256": entry["digest"],
+            "source_commit": record["head"], "accepted_at": "2026-12-03T00:00:00Z", "role": "qa",
+            "commands": [], "planted_bugs": [], "findings": [], "blocked_by": []}))
+        main_before = sh(self.root, "git", "status", "--porcelain")
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(evidence, "find_root", return_value=wt), contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(err):
+            code = pk.main(["evidence", "accept", self.AH, str(accepted), "--done"])
+        self.assertEqual((code, err.getvalue()), (0, ""), out.getvalue())
+        self.assertNotIn("ad-hoc tracking", out.getvalue())
+        self.assertEqual(sh(self.root, "git", "status", "--porcelain"), main_before)  # main checkout untouched
+        self.assertEqual(self.tracking()["state"], "queued")
+        self.assertNotIn("controller-state.json", sh(wt, "git", "status", "--porcelain"))
+        commit(wt, "accepted")
+        code, out, err = self.pk("merge", self.AH)
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertIn(f"{self.AH}: ad-hoc tracking closed", out)
+        self.assertEqual((self.tracking()["state"], self.tracking()["note"]), ("closed", "keep this note"))
+
+
+@skip_unless_slow()
 class MergeTests(LandBase):
     def test_a_branch_qa_has_not_accepted_is_never_merged(self):
         self.standard(done=False)
