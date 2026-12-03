@@ -2,12 +2,12 @@
 
 ## 0.9.1
 
-Four fixes found while running a programme: a hand-off that grew on every pass, ad-hoc tasks that stayed "queued" after they were finished, change requests whose placeholder text read as an approval, and evidence a remote run left behind without a word.
+A fix release that keeps the hand-off short and the bookkeeping honest: the hand-off stays within its size budget, finished work drops out of it by itself, a placeholder no longer passes for an approval, and a remote run tells you about evidence it left behind.
 
-- **The hand-off's list of agents past the fresh-agent threshold now shrinks** (R1557). It listed every agent ever flagged, which in one programme was 24 KB of a 60 KB budget and pushed the hand-off over budget on every pass. It now lists only the agents of tasks that are still open (a register task that is not done, or an ad-hoc task that is not done or merged and not closed), newest first, at most 10, and one line counts the rest: "N earlier agents of finished tasks: see `pk cost report`". `pk cost report` still lists every one.
-- **A finished ad-hoc task's tracking closes by itself** (R1559). `pk merge` now sets the task's ad-hoc tracking to closed, keeping its note, and commits it with the rest of its bookkeeping. `pk evidence accept --done` leaves the tracking alone: it runs in the task worktree, and writing the main checkout's state from there would race the controller. The hand-off's Now list also leaves out an ad-hoc task whose status is done or merged, so tasks finished before this release drop out without a hand edit.
-- **A placeholder is not an approval** (R1546, R1550). A change request whose Approval section held only "(pending: the user)" counted as approved, and one whose Applied section held only "(not applied: draft)" made `pk change apply` say "already applied". A section whose only content is one line in parentheses now counts as empty, as a blank one does; any other text counts as before.
-- **`pk remote run` names the evidence it leaves on the lane** (R1558). A long producer run's results record stayed on the lane because `--get` was not given. After a run, one `not copied back:` line names each new untracked file under `program/evidence/` that no `--get` path brought back, with the `--get` that would. Nothing else changes: nothing more is copied.
+- **The hand-off stays within its size budget.** Its list of agents past the fresh-agent threshold used to keep every agent ever flagged, so it grew on every pass. It now lists only the agents of tasks that are still open, newest first, at most 10, and one line counts the rest: "N earlier agents of finished tasks: see `pk cost report`". `pk cost report` still lists every one.
+- **Finished work drops out by itself.** `pk merge` now closes a finished ad-hoc task's tracking, keeping its note. The hand-off's Now list also leaves out an ad-hoc task whose status is done or merged, so tasks finished before this release disappear without a hand edit.
+- **A placeholder is not an approval.** A change request whose Approval section held only "(pending: the user)" counted as approved, and one whose Applied section held only "(not applied: draft)" made `pk change apply` say "already applied". A section whose only content is one line in parentheses now counts as empty, like a blank one; any other text counts as before.
+- **`pk remote run` tells you what it left behind.** After a run, one `not copied back:` line names each new file under `program/evidence/` that no `--get` path brought back, with the `--get` that would. Nothing more is copied than before.
 
 ### Upgrading from 0.9.0
 `sh install.sh /path/to/your-repo --upgrade`. Nothing in `program/` has to change. Run `pk handoff update` once so the hand-off drops the agents of finished tasks; ad-hoc tasks already finished but still tracked as queued leave the Now list at once and can be closed with `pk adhoc set <ID> closed` when you like.
@@ -37,11 +37,19 @@ This release is about gate speed. A gate no longer has to run the whole test sui
 
 - `pk gate` has a new action, `train`; `pk remote gate` has a new flag, `--train`.
 - Results records may carry a new optional field, `gate_run`. Records written before keep validating as before.
-- The controller's reading budget rose slightly (56.3 KB) for one new line in the execute playbook.
 
 ### Turning it on
 
-Add a `test_scope` section to `program/checks.yaml` (`docs/DESIGN.md`, section 9.3). Trains need no setting, but every member's producer must use this kit (0.9.0 or later): merge main into an older branch first.
+The affected-only test step is off until you add a `test_scope` section to `program/checks.yaml` (see the design notes on test scope):
+
+| Setting | What it turns on |
+|---|---|
+| `test_scope.mode: affected` with `affected` and `package_paths` | run only the tests a change can affect |
+| `test_scope.full_when` / `full_tiers` | when the whole suite still runs |
+| `test_scope.always` | packages whose tests read other packages' files |
+| `test_scope.merge_check` | scope the merge check the same way |
+
+Gate trains need no setting, but every member's producer must use this kit (0.9.0 or later): merge main into an older branch first.
 
 ### Upgrading from 0.8.1
 `sh install.sh /path/to/your-repo --upgrade`. Nothing in `program/` has to change: without a `test_scope` section the test step runs the full `test` command as before, and trains are used only when asked for (`pk gate train`, `pk remote gate --train`).
