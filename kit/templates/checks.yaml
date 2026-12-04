@@ -72,6 +72,11 @@ tiers:
 #                                 # result in the hand-back gate instead of running again (default false)
 #     plant_row_seconds: 110      # (0.6.0) one row slot of pk gate plants --chunk-seconds when no plants or
 #                                 # results record measured it yet; absent, 120
+#     producer_reuse_test: true   # (0.10.0) produce.py's run_command takes the test step's result for an
+#                                 # identical command instead of running it again (default false)
+#     early_plants: true          # (0.10.0) the planted bugs are judged beside the test step, in a worktree of
+#                                 # the head, under PK_PLANTS_WRAP (remote.plants_wrap on a lane); the evidence
+#                                 # step takes the killed rows and judges the rest (default false)
 # Optional (0.6.0): files that merge as a union of both sides' lines when a task branch and main both changed
 # them (append-only lists, such as a migrations journal each side added an entry to). An entry is a path, a
 # directory or a glob, as for tiers. pk merge, the gates' trial merge, pk merge check and the late-work rule
@@ -112,6 +117,12 @@ tiers:
 #         - "-c"
 #         - 0-5
 #     workers: 3
+#     plants_wrap:              # (0.10.0) the wrapper of evidence.early_plants on a lane (a second slot, say)
+#       - nice
+#       - "-n"
+#       - "10"
+#     detach: true              # (0.10.0) the lane step runs detached on its host and this command follows it
+#                               # with short polls; `pk remote attach <ID|owner>` follows it again after a drop
 # Optional (0.6.0), the research track (playbook 08): an isolated folder of strategy items that graduate into
 # work only by a ruling that names them. `pk research check` (and D8 of pk drift) refuses a task or brief file that
 # cites an item not yet graduated. An empty mapping takes every default (folder research, its README.md as the

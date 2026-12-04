@@ -145,11 +145,13 @@ class YamlTemplateTests(unittest.TestCase):
                           "reuse_ignore": ["docs/"], "reuse_compare": ["program/tools/"],
                           "step_timeout": 7200,  # 0.5.5: the evidence step's limit (KF-23)
                           "plan_reuse_test": True,  # 0.6.0: the plan step reuses the test step (KF-33)
-                          "plant_row_seconds": 110}},  # 0.6.0: one row slot of pk gate plants (KF-34)
+                          "plant_row_seconds": 110,  # 0.6.0: one row slot of pk gate plants (KF-34)
+                          "producer_reuse_test": True, "early_plants": True}},  # 0.10.0: shorter gates
             {"merge": {"union_files": ["db/migrations/journal.txt"]}},  # 0.6.0: union merges (KF-38)
             {"remote": {"dir": "lanes", "lanes": ["lane1", "lane2"], "setup": [["make", "deps"]],  # 0.6.0: pk remote
                         "env": {"PK_LOCK_NAME": "pk-heavy"}, "wrap": ["nice", "-n", "5"],
-                        "lane_wrap": {"lane1": ["taskset", "-c", "0-5"]}, "workers": 3}},
+                        "lane_wrap": {"lane1": ["taskset", "-c", "0-5"]}, "workers": 3,
+                        "plants_wrap": ["nice", "-n", "10"], "detach": True}},
             {"research": {"folder": "research", "archive": "docs/research-archive",  # 0.6.0: the research track
                           "item_pattern": "RI-\\d+", "other_ids": ["RD-\\d+", "H-\\d+"],
                           "guard": ["program/tasks/*/SPEC.md", "program/tasks/*/PLAN.md", "program/tasks/*/BRIEF.md",

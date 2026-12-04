@@ -125,7 +125,8 @@ class Configuration(unittest.TestCase):
         self.assertEqual(evidence.parse_config(None), {"plant_workers": 1, "reuse_unchanged_code": False,
                                                        "reuse_ignore": [], "reuse_compare": [],
                                                        "step_timeout": None, "plan_reuse_test": False,
-                                                       "plant_row_seconds": None})
+                                                       "plant_row_seconds": None, "producer_reuse_test": False,
+                                                       "early_plants": False})
         self.assertEqual(evidence.parse_config({"plant_workers": 4})["plant_workers"], 4)
 
     def test_a_bad_evidence_section_is_refused_by_name(self):

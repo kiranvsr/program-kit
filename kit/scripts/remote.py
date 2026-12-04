@@ -14,6 +14,12 @@
                   [--preflight | --no-preflight] [--dry-run] <owner>
                   -- <command> ...
     pk remote log <ID> [--host VAR] [--lane L] [--file NAME] [--grep PATTERN | --tail N | --copy DEST]
+    pk remote attach <ID|owner> [--forget]
+
+From 0.10.0, with `remote.detach`, `pk remote gate` (one task) and `pk remote run` start the lane step detached on its
+host (`<dir>/runs/<id>/`) and follow it with short ssh polls, retried while the host does not answer; a host
+unreachable past `detach.unreachable_seconds` exits 75 with the run left going, and `pk remote attach` follows it again
+and copies back what a normal finish copies (`_detached`, `_follow`, `_follow_and_finish`).
 
 `<ID>` is any task ID `pk gate handback` takes: a register task or an ad-hoc `AH-<nnnn>` (`pk adhoc add`), with its
 branch `task/<ID>` and its worktree from `pk worktree new <ID>` (0.7.3, KF-71: an ad-hoc batch or chore takes an ID
@@ -126,10 +132,11 @@ import outcome
 import plants as plants_module
 import stepmarks
 import store
-from common import KitError, find_root, git
+from common import KitError, find_root, git, read_text
 
 KEYS = ("host_env", "hosts_env", "dir", "dir_env", "lanes", "sizes", "setup", "env", "wrap", "lane_wrap", "workers",
-        "keep_worktrees", "disk_warn_percent", "doctor", "before_push")
+        "keep_worktrees", "disk_warn_percent", "doctor", "before_push",
+        "plants_wrap", "detach")  # 0.10.0
 DOCTOR_KEYS = ("tools", "min_free_gb", "before_steps")
 BEFORE_PUSH_SECONDS = 600  # seconds one `remote.before_push` check may take before the gate stops (KF-86)
 SHOWN_LINES = 20  # output lines of a failed check shown
@@ -157,6 +164,31 @@ PREPARE_TREE_SINCE = (0, 7, 3)  # the first kit with `pk ext prepare-tree` (KF-7
 
 
 # --- the checks.yaml section ------------------------------------------------------------------------------
+
+RUNS = "runs"  # 0.10.0: <dir>/runs/<run id>/ on a host holds a detached run's script, output, exit and copy-back
+FOLLOW_DIR = "pk-remote"  # 0.10.0: <git common dir>/pk-remote/<run id>.json, the runs this checkout follows
+FOLLOW_CALL_SECONDS = 120  # the limit of one follow poll's ssh call
+DETACH_KEYS = ("unreachable_seconds", "poll_seconds")
+DETACH_DEFAULTS = {"unreachable_seconds": 1800, "poll_seconds": 15}
+FOLLOW_MARK = b"\npk-follow "
+
+
+def _detach(value) -> dict | None:
+    """`remote.detach` (0.10.0): true, or {unreachable_seconds, poll_seconds}; None when absent or false."""
+    if value is None or value is False:
+        return None
+    if value is True:
+        return dict(DETACH_DEFAULTS)
+    if not isinstance(value, dict) or set(value) - set(DETACH_KEYS):
+        raise KitError("checks.yaml: remote.detach must be true or false, or a mapping of " + ", ".join(DETACH_KEYS))
+    found = dict(DETACH_DEFAULTS)
+    for key in DETACH_KEYS:
+        item = value.get(key, found[key])
+        if not (isinstance(item, (int, float)) and not isinstance(item, bool) and item > 0):
+            raise KitError(f"checks.yaml: remote.detach.{key} must be a number of seconds above 0")
+        found[key] = item
+    return found
+
 
 def _argv(value, where: str, empty: bool = False) -> list[str]:
     if not isinstance(value, list) or (not value and not empty) or not all(isinstance(p, str) and p for p in value):
@@ -324,7 +356,11 @@ def parse(value) -> dict | None:
               "lane_wrap": {lane: _argv(argv, f"remote.lane_wrap.{lane}", empty=True)
                             for lane, argv in lane_wrap.items()},
               "workers": workers}
-    for key, item in (("hosts_env", hosts_env), ("lane_sizes", lane_sizes if mapped else None), ("sizes", sizes),
+    plants_wrap = value.get("plants_wrap")
+    if plants_wrap is not None:
+        plants_wrap = _argv(plants_wrap, "remote.plants_wrap")
+    for key, item in (("plants_wrap", plants_wrap), ("detach", _detach(value.get("detach"))),
+                      ("hosts_env", hosts_env), ("lane_sizes", lane_sizes if mapped else None), ("sizes", sizes),
                       ("keep_worktrees", keep), ("disk_warn_percent", warn), ("doctor", _doctor(value.get("doctor"))),
                       ("before_push", None if before_push is None else [
                           _argv(item, "remote.before_push: each check") for item in before_push])):
@@ -470,6 +506,8 @@ def _exports(settings: dict) -> list[str]:
     lines = [f"export {key}={_q(value)}" for key, value in settings["env"].items()]
     if settings["workers"] is not None:
         lines.append(f"export PK_PLANT_WORKERS={settings['workers']}")
+    if settings.get("plants_wrap"):  # 0.10.0: the wrapper of the gate's plants beside its test step
+        lines.append(f"export {gate.PLANTS_WRAP_ENV}={_q(shlex.join(settings['plants_wrap']))}")
     lines.append("export PYTHONUNBUFFERED=1")
     return lines
 
@@ -813,10 +851,21 @@ def _pick(settings: dict, pairs: list[tuple[dict, str]], wanted: str, size: str 
 # --- copying back -------------------------------------------------------------------------------------------
 
 def _fetch_files(settings: dict, where: str, listing: str,
-                 mark: tuple[str, str] | None = None) -> list[tuple[str, bytes]]:
+                 mark: tuple[str, str] | None = None, key: str | None = None) -> list[tuple[str, bytes]]:
     """(relative path, bytes) of the files the remote `listing` command names (NUL-separated, relative to the remote
     directory `where`), read through one tar stream; [] when `where` is not there. `mark` (lane directory, worktree
-    name) is the copy-back mark the step left, removed when this ends."""
+    name) is the copy-back mark the step left, removed when this ends. While a detached run is copied back (0.10.0)
+    the files come from the tar its lane step collected under `key` instead (`_collect_lines`)."""
+    if _DETACHED is not None and key is not None:
+        proc = _remote(settings, "\n".join([*_run_dir_lines(settings, _DETACHED["id"]),
+                                            f"f=\"$d\"/{_q(key + '.tar')}", '[ -f "$f" ] || exit 3', 'cat "$f"']),
+                       capture=True)
+        if proc.returncode == 3:
+            return []
+        if proc.returncode != 0:
+            raise KitError("pk remote: cannot read the run's files back: "
+                           + _scrub(settings, " ".join(proc.stderr.decode("utf-8", "replace").split()))[:400])
+        return _members(proc.stdout)
     clear = []
     if mark is not None and not settings["keep_worktrees"]:
         lane_dir, name = mark
@@ -910,14 +959,37 @@ def _bring_records(wt: Path, task_id: str, files: list[tuple[str, bytes]], kinds
     return written
 
 
+def _digests_listing(task_id: str, stamp: str) -> str:
+    return (f"{{ d=\"$(git rev-parse --git-common-dir)\"/{keptlogs.DIR}/{_q(task_id)}; if [ -d \"$d\" ]; then "
+            f"find \"$d\" -maxdepth 1 -type f -name {_q(stamp + '-*.digest')} -print0; fi; }}")
+
+
+def _outcome_listing(task_id: str, stamp: str) -> str:
+    return (f"{{ d=\"$(git rev-parse --git-common-dir)\"/{keptlogs.DIR}/{_q(task_id)}; if [ -d \"$d\" ]; then "
+            f"find \"$d\" -maxdepth 1 -type f -name {_q(stamp + '-outcome*.json')} -print0; fi; }}")
+
+
+def _marks_listing(task_id: str) -> str:
+    return (f"{{ d=\"$(git rev-parse --git-common-dir)\"/{keptlogs.DIR}/{_q(task_id)}/{stepmarks.DIR}; "
+            "if [ -d \"$d\" ]; then find \"$d\" -maxdepth 1 -type f -name '[0-9a-f]*.json' -print0; fi; }")
+
+
+def _records_listing(task_id: str, kind: str) -> str:
+    """The lane worktree's new records of a gate (results, plants and the pointer) or of a plants step."""
+    folder = f"{store.BASE}/{task_id}"
+    if kind == "gate":
+        return (f"git ls-files -z -m -o --exclude-standard -- {_q(folder + '/results')} {_q(folder + '/plants')} "
+                f"{_q(store.pointer_path(task_id))}")
+    return f"git ls-files -z -o --exclude-standard -- {_q(folder + '/' + store.PLANTS)}"
+
+
 def _kept_digests(root: Path, settings: dict, lane: str, task_id: str, stamp: str) -> None:
     """After a failed gate step: copy back the failure digest of each log this run kept on the lane (0.7.6, KF-77)
     into this checkout's `<git common dir>/pk-logs/<ID>/` as `<VAR>-<lane>-<name>.digest`, and say where the full
     log stays on the lane (by host variable, lane and path, never the host) and how to read it."""
-    listing = (f"{{ d=\"$(git rev-parse --git-common-dir)\"/{keptlogs.DIR}/{_q(task_id)}; if [ -d \"$d\" ]; then "
-               f"find \"$d\" -maxdepth 1 -type f -name {_q(stamp + '-*.digest')} -print0; fi; }}")
+    listing = _digests_listing(task_id, stamp)
     try:
-        found = _fetch_files(settings, f"{settings['base']}/{lane}", listing)
+        found = _fetch_files(settings, f"{settings['base']}/{lane}", listing, key="digests")
     except KitError as exc:
         _say(f"the failure digest did not come back: {exc}")
         return
@@ -976,11 +1048,10 @@ def _unreachable(root: Path, settings: dict, lane: str, task_id: str, head: str,
 def _lane_outcome(root: Path, settings: dict, lane: str, task_id: str, stamp: str) -> None:
     """Copy this run's outcome record back from the lane as `<VAR>-<lane>-<stamp>-outcome.json` beside the kept logs,
     its `where` now `<VAR>:<lane>`."""
-    listing = (f"{{ d=\"$(git rev-parse --git-common-dir)\"/{keptlogs.DIR}/{_q(task_id)}; if [ -d \"$d\" ]; then "
-               f"find \"$d\" -maxdepth 1 -type f -name {_q(stamp + '-outcome*.json')} -print0; fi; }}")
+    listing = _outcome_listing(task_id, stamp)
     var, found = settings["host_var"], []
     try:
-        found = _fetch_files(settings, f"{settings['base']}/{lane}", listing)
+        found = _fetch_files(settings, f"{settings['base']}/{lane}", listing, key="outcome")
     except KitError as exc:
         _say(f"the lane's gate outcome did not come back: {exc}")
     here = keptlogs.folder(_common(root), task_id)
@@ -1054,11 +1125,10 @@ def _marks_lines(task_id: str) -> list[str]:
 def _lane_marks(root: Path, settings: dict, lane: str, task_id: str) -> None:
     """Copy the marks the lane's gate wrote back into this task's steps folder, only names not there yet, each
     `where` now `<VAR>:<lane>`. A failure is said and nothing else changes (the gate's exit code is the lane's)."""
-    listing = (f"{{ d=\"$(git rev-parse --git-common-dir)\"/{keptlogs.DIR}/{_q(task_id)}/{stepmarks.DIR}; "
-               "if [ -d \"$d\" ]; then find \"$d\" -maxdepth 1 -type f -name '[0-9a-f]*.json' -print0; fi; }")
+    listing = _marks_listing(task_id)
     var, here, wrote = settings["host_var"], keptlogs.folder(_common(root), task_id) / stepmarks.DIR, 0
     try:
-        found = _fetch_files(settings, f"{settings['base']}/{lane}", listing)
+        found = _fetch_files(settings, f"{settings['base']}/{lane}", listing, key="marks")
         for name, raw in sorted(found):
             base = PurePosixPath(name).name
             if not stepmarks.NAME.match(base):
@@ -1157,22 +1227,34 @@ def _step(root: Path, settings: dict, task_id: str, branch: str, kind: str, pk_a
     owner = f"remote-{kind}-{task_id}"
     name = task_id.lower()
     kit, kit_note = _lane_kit(root, main_sha, f".worktrees/{name}", _kit_version_at(root, head), f"{kind} {task_id}")
+    detached = kind == "gate" and settings.get("detach") is not None  # 0.10.0
+    run_id = f"{kind}-{task_id}"
+    if detached and not dry_run:
+        _refuse_running(root, settings, run_id)
     settings, lane, plan = _target(settings, kind, wanted, host_var, size, dry_run)
     command = [*_prefix(settings, lane), "python3", kit, "gate",
                "handback" if kind == "gate" else "plants", task_id, "--branch", branch, *pk_args]
     stamp = keptlogs.stamp()  # names this run's kept logs on the lane, so its digest is found (0.7.6, KF-77)
     resume = kind == "gate" and _resume_on(root, pk_args)
+    collect = [("records", f".worktrees/{name}", _records_listing(task_id, kind), False),
+               ("outcome", ".", _outcome_listing(task_id, stamp), False),
+               *([("marks", ".", _marks_listing(task_id), False)] if resume else []),
+               ("digests", ".", _digests_listing(task_id, stamp), False)]
 
     def lane_script(marks: bytes | None) -> str:
-        body = [*(_marks_lines(task_id) if marks else []), *_clean_lines(settings, name), *_mark_lines(settings, name),
+        body = [*(_marks_lines(task_id) if marks else []), *_clean_lines(settings, name),
+                *([] if detached else _mark_lines(settings, name)),
                 *_prepare_task(task_id, branch), *_prune_lines(), *_prepare_lines(f".worktrees/{name}", head, kit),
                 *_setup_lines(settings, f".worktrees/{name}"), f"export {keptlogs.STAMP_ENV}={_q(stamp)}",
                 *([f"export {stepmarks.WHERE_ENV}={_q(settings['host_var'] + ':' + lane)}"] if resume else []),
-                "exec " + shlex.join(command)]
+                *(_ending(command, collect) if detached else ["exec " + shlex.join(command)])]
         return _lane_script(settings, lane, owner, main_sha, body, head[:12])
 
     if dry_run:
         _dry(settings, f"{kind} {task_id}", plan, refspecs, command, lane_script(None), kit_note)
+        if detached:
+            print(f"remote: detached (remote.detach): the host keeps the run in {settings['base']}/{RUNS}/{run_id} "
+                  f"and this command follows it with short ssh polls; pk remote attach {task_id} follows it again")
         if kind == "gate":
             print(f"remote: a failing step keeps its full output on the lane, at {settings['base']}/{lane}/.git/"
                   f"{keptlogs.DIR}/{task_id}/{stamp}-<step>.log (until {task_id} is merged, or "
@@ -1196,37 +1278,314 @@ def _step(root: Path, settings: dict, task_id: str, branch: str, kind: str, pk_a
         _say(f"{reason}; {then}")
         return 1
     marks = _marks_tar(root, task_id) if resume else None  # built after the preflight, before the push
+    rec = {"id": run_id, "kind": kind, "task_id": task_id, "branch": branch, "wt": str(wt), "name": name,
+           "lane": lane, "host_var": settings["host_var"], "stamp": stamp, "resume": resume, "head": head,
+           "main": main_sha}
     script = lane_script(marks)
     _push(root, settings, refspecs)
     _say(f"{task_id} {kind} on {_label(settings)}:{lane} at {head[:12]}: {shlex.join(command)}")
+    if detached:
+        return _detached(root, settings, rec, script, marks)
     proc = _remote(settings, script, stdin=marks)
     if kind == "gate" and proc.returncode == SSH_FAILED:  # ssh itself failed: the lane never answered (KF-79)
         return _unreachable(root, settings, lane, task_id, head, main_sha)
+    return _step_back(root, settings, rec, proc.returncode)
+
+
+def _step_back(root: Path, settings: dict, rec: dict, code: int) -> int:
+    """After a gate or plants step on a lane ended with `code`: copy back what it wrote (for plants, then adopt it)."""
+    kind, task_id, lane, name, wt = rec["kind"], rec["task_id"], rec["lane"], rec["name"], Path(rec["wt"])
     lane_dir = f"{settings['base']}/{lane}"
     lane_wt = f"{lane_dir}/.worktrees/{name}"
-    folder = f"{store.BASE}/{task_id}"
+    listing = _records_listing(task_id, kind)
     if kind == "gate":
-        listing = (f"git ls-files -z -m -o --exclude-standard -- {_q(folder + '/results')} {_q(folder + '/plants')} "
-                   f"{_q(store.pointer_path(task_id))}")
-        written = _bring_records(wt, task_id, _fetch_files(settings, lane_wt, listing, (lane_dir, name)),
+        written = _bring_records(wt, task_id, _fetch_files(settings, lane_wt, listing, (lane_dir, name), "records"),
                                  ("results", "plants"), True)
     else:
-        listing = f"git ls-files -z -o --exclude-standard -- {_q(folder + '/' + store.PLANTS)}"
-        written = _bring_records(wt, task_id, _fetch_files(settings, lane_wt, listing, (lane_dir, name)),
+        written = _bring_records(wt, task_id, _fetch_files(settings, lane_wt, listing, (lane_dir, name), "records"),
                                  (store.PLANTS,), False)
     for path in written:
         _say(f"copied back {path}")
     if kind == "gate":
-        _lane_outcome(root, settings, lane, task_id, stamp)
-        if resume:
+        _lane_outcome(root, settings, lane, task_id, rec["stamp"])
+        if rec["resume"]:
             _lane_marks(root, settings, lane, task_id)
-    if kind == "gate" and proc.returncode != 0:
-        _kept_digests(root, settings, lane, task_id, stamp)
+    if kind == "gate" and code != 0:
+        _kept_digests(root, settings, lane, task_id, rec["stamp"])
     if kind == "plants" and written:
         with lock.held(f"remote-adopt-{task_id}", name=ADOPT_LOCK, cwd=root):
-            plants_module.adopt(root, task_id, branch)
-    _say(f"exit {proc.returncode}; commit the copied evidence on {branch} as after a local run")
-    return proc.returncode
+            plants_module.adopt(root, task_id, rec["branch"])
+    _say(f"exit {code}; commit the copied evidence on {rec['branch']} as after a local run")
+    return code
+
+
+# --- detached runs (0.10.0) -----------------------------------------------------------------------------------
+
+_DETACHED: dict | None = None  # {id} while a detached run's files are copied back from its run folder
+
+
+def _run_dir_lines(settings: dict, run_id: str) -> list[str]:
+    """Shell lines that set `d` to the run's folder on the host, `<dir>/runs/<run id>` (dir relative to the home)."""
+    return [f"base={_q(settings['base'])}", 'case "$base" in /*) ;; *) base="$(pwd)/$base" ;; esac',
+            f"d=\"$base\"/{RUNS}/{_q(run_id)}"]
+
+
+def _ending(command: list[str], collect: list[tuple[str, str, str, bool]]) -> list[str]:
+    """The end of a detached lane step's body, in place of `exec <command>`: run it, then (still under the lane's
+    lock, before another step may remove the worktree) put what the copy-back reads into the run's folder: for each
+    (key, directory from the lane root, listing, listing only) the listing as `<key>.list` and, unless listing only,
+    a tar of the files it names as `<key>.tar`; then exit with the command's status."""
+    lines = [f"{shlex.join(command)} && pk_rc=0 || pk_rc=$?"]
+    for key, where, listing, only in collect:
+        out = f"\"$PK_RUN_DIR\"/{_q(key)}"
+        tar = "" if only else (f" && COPYFILE_DISABLE=1 tar -cf {out}.tar.part --null -T {out}.list && "
+                               f"mv -f {out}.tar.part {out}.tar")
+        lines.append(f"(cd \"$lane_root\"/{_q(where)} 2>/dev/null && {listing} > {out}.list{tar}) || "
+                     f"echo 'remote: the copy-back of {key} could not be collected' >&2")
+    lines.append("exit $pk_rc")
+    return lines
+
+
+# The run's own process on the host: it outlives the ssh session that started it (nohup, its own session when setsid
+# exists), runs the lane script with its input, keeps the output, then writes the exit status.
+_RUNNER = r"""d=$1
+echo $$ > "$d/pid"
+PK_RUN_DIR=$d
+export PK_RUN_DIR
+sh "$d/script" < "$d/stdin" > "$d/out" 2>&1
+echo $? > "$d/rc.part" && mv -f "$d/rc.part" "$d/rc"
+"""
+
+
+def _launch_script(settings: dict, run_id: str, script: str) -> str:
+    """One ssh call: refuse (exit 4) while a run of this id is still going on the host; else lay out its folder, keep
+    the input read from standard input, start the runner detached and wait until it wrote its pid."""
+    return "\n".join([
+        *_run_dir_lines(settings, run_id),
+        'if [ -f "$d/pid" ] && kill -0 "$(cat "$d/pid")" 2>/dev/null; then echo "pk-detach: running"; exit 4; fi',
+        'rm -rf "$d" && mkdir -p "$d" || exit 1',
+        'cat > "$d/stdin"',
+        f"printf '%s' {_q(script)} > \"$d/script\"",
+        f"printf '%s' {_q(_RUNNER)} > \"$d/runner\"",
+        'if command -v setsid >/dev/null 2>&1; then setsid nohup sh "$d/runner" "$d" >/dev/null 2>&1 </dev/null &',
+        'else nohup sh "$d/runner" "$d" >/dev/null 2>&1 </dev/null & fi',
+        'i=0; while [ ! -f "$d/pid" ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done',
+        'echo "pk-detach: started"',
+    ])
+
+
+def _poll_script(settings: dict, run_id: str, offset: int) -> str:
+    """One follow poll: the run's output after `offset` bytes, then a `pk-follow <size> <state>` line: running, done
+    <exit>, gone (its process ended without an exit status) or missing (no such run on the host)."""
+    return "\n".join([
+        *_run_dir_lines(settings, run_id),
+        "[ -d \"$d\" ] || { printf '\\npk-follow 0 missing\\n'; exit 0; }",
+        's=$(wc -c < "$d/out" 2>/dev/null || echo 0); s=$((s+0))',
+        f"if [ \"$s\" -gt {int(offset)} ]; then tail -c +{int(offset) + 1} \"$d/out\" | head -c $((s - {int(offset)})); fi",
+        'if [ -f "$d/pid" ] && kill -0 "$(cat "$d/pid")" 2>/dev/null; then st=running; '
+        'elif [ -f "$d/rc" ]; then st="done $(cat "$d/rc")"; else st=gone; fi',
+        "printf '\\npk-follow %s %s\\n' \"$s\" \"$st\"",
+    ])
+
+
+def _poll_once(settings: dict, run_id: str, offset: int) -> tuple[bytes, int, str] | None:
+    """(new output, new offset, state) of one poll, or None when the host did not answer in time."""
+    try:
+        proc = subprocess.run(_ssh_argv(settings, _poll_script(settings, run_id, offset)), capture_output=True,
+                              stdin=subprocess.DEVNULL, timeout=FOLLOW_CALL_SECONDS)
+    except subprocess.TimeoutExpired:
+        return None
+    at = proc.stdout.rfind(FOLLOW_MARK)
+    if proc.returncode != 0 or at < 0:
+        return None
+    fields = proc.stdout[at + len(FOLLOW_MARK):].decode("utf-8", "replace").split()
+    if len(fields) < 2 or not fields[0].isdigit():
+        return None
+    data = proc.stdout[:at]
+    size = int(fields[0])
+    return data, offset + len(data) if size >= offset else 0, " ".join(fields[1:])
+
+
+def _follow_seconds(settings: dict) -> tuple[float, float]:
+    """(seconds between polls, seconds a host may stay unreachable) of remote.detach; PK_REMOTE_POLL overrides the
+    first."""
+    detach = settings["detach"]
+    poll = _poll() if os.environ.get(POLL_ENV, "").strip() else float(detach["poll_seconds"])
+    return poll, float(detach["unreachable_seconds"])
+
+
+def _follow(settings: dict, rec: dict, root: Path) -> tuple[str, int | None]:
+    """Follow a detached run with short ssh polls, printing its output as it comes: ("done", exit), ("gone", None),
+    ("missing", None) or ("unreachable", None) once the host did not answer for remote.detach.unreachable_seconds. A
+    poll that fails is tried again, sooner first, then at most once a minute (or each poll interval, if longer)."""
+    poll, limit = _follow_seconds(settings)
+    offset, down, tries = int(rec.get("offset", 0)), None, 0
+    out = sys.stdout.buffer
+    while True:
+        got = _poll_once(settings, rec["id"], offset)
+        now = time.monotonic()
+        if got is None:
+            if down is None:
+                down = now
+                _say(f"{_label(settings)}:{rec['lane']} did not answer; trying again (the run goes on there)")
+            if now - down >= limit:
+                return "unreachable", None
+            time.sleep(min(poll * 2 ** tries, max(poll, 60.0), max(0.0, limit - (now - down)) + 0.01))
+            tries += 1
+            continue
+        if down is not None:
+            _say(f"{_label(settings)}:{rec['lane']} answers again after {now - down:.0f} s; following on")
+            down, tries = None, 0
+        data, offset, state = got
+        if data:
+            out.write(data)
+            out.flush()
+        if offset != rec.get("offset"):
+            rec["offset"] = offset
+            _save_follow(root, rec)
+        if state.startswith("done "):
+            code = state.split()[1]
+            return "done", int(code) if code.lstrip("-").isdigit() else 1
+        if state in ("gone", "missing"):
+            return state, None
+        time.sleep(poll)
+
+
+def _follow_path(root: Path, run_id: str) -> Path:
+    return _common(root) / FOLLOW_DIR / f"{run_id}.json"
+
+
+def _save_follow(root: Path, rec: dict) -> None:
+    path = _follow_path(root, rec["id"])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _write_new(path, (json.dumps(rec, indent=2, sort_keys=True) + "\n").encode("utf-8"), None)
+
+
+def _load_follow(root: Path, run_id: str) -> dict | None:
+    try:
+        rec = json.loads(read_text(_follow_path(root, run_id)))
+    except (KitError, ValueError):
+        return None
+    return rec if isinstance(rec, dict) and rec.get("id") == run_id else None
+
+
+def _drop_follow(root: Path, run_id: str) -> None:
+    try:
+        _follow_path(root, run_id).unlink()
+    except FileNotFoundError:
+        pass
+
+
+def _host_of(settings: dict, rec: dict) -> dict:
+    """The settings for the host a followed run is on; KitError when its variable is not set here now."""
+    for host in settings["hosts"]:
+        if host["var"] == rec["host_var"]:
+            return _on(settings, host)
+    raise KitError(f"{rec['host_var']} is not set: export it with the ssh destination of the host the run of "
+                   f"{rec['id']} is on, then run pk remote attach again")
+
+
+def _refuse_running(root: Path, settings: dict, run_id: str) -> None:
+    """Before anything is pushed: refuse while this checkout follows a run of `run_id` that is still going, that ended
+    but was never copied back, or whose host does not answer; forget one its host no longer has."""
+    rec = _load_follow(root, run_id)
+    if rec is None:
+        return
+    where = f"{rec['host_var']}:{rec['lane']}"
+    got = _poll_once(_host_of(settings, rec), run_id, int(rec.get("offset", 0)))
+    state = got[2] if got is not None else "unreachable"
+    if state in ("gone", "missing"):
+        _drop_follow(root, run_id)
+        return
+    what = {"running": "is still going", "unreachable": "may still be going (its host does not answer)"}.get(
+        state, "ended but its results were never copied back")
+    raise KitError(f"pk remote: refused: the run {run_id} on {where} {what}; pk remote attach {run_id.split('-', 1)[1]} "
+                   f"follows it and copies its results back (pk remote attach {run_id.split('-', 1)[1]} --forget "
+                   "stops following it from here). Nothing was pushed and nothing started")
+
+
+def _launch(settings: dict, rec: dict, script: str, stdin: bytes | None) -> bool:
+    """Start the detached run; False when the host did not answer (the follow then says whether it started). A run
+    of the same id still going there is refused."""
+    proc = subprocess.run(_ssh_argv(settings, _launch_script(settings, rec["id"], script)), input=stdin or b"",
+                          capture_output=True)
+    if proc.returncode == 4 and b"pk-detach: running" in proc.stdout:
+        raise KitError(f"pk remote: refused: a run {rec['id']} is still going on {rec['host_var']} (started from another "
+                       "checkout or a lost follow record); nothing new started")
+    if proc.returncode != 0 or b"pk-detach: started" not in proc.stdout:
+        _say(f"the start of the run on {_label(settings)}:{rec['lane']} did not answer cleanly "
+             f"(ssh exit {proc.returncode}); following it to see whether it started")
+        return False
+    return True
+
+
+def _detached(root: Path, settings: dict, rec: dict, script: str, stdin: bytes | None) -> int:
+    """Start a lane step as a detached run on its host (remote.detach), then follow it and copy back its results."""
+    rec = {**rec, "offset": 0, "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    _save_follow(root, rec)
+    try:
+        _launch(settings, rec, script, stdin)
+    except KitError:
+        _drop_follow(root, rec["id"])
+        raise
+    _say(f"the run {rec['id']} goes on on {_label(settings)}:{rec['lane']} whatever happens to this session; "
+         f"pk remote attach {rec['id'].split('-', 1)[1]} follows it again")
+    return _follow_and_finish(root, settings, rec)
+
+
+def _follow_and_finish(root: Path, settings: dict, rec: dict) -> int:
+    global _DETACHED
+    state, code = _follow(settings, rec, root)
+    ident, where = rec["id"].split("-", 1)[1], f"{rec['host_var']}:{rec['lane']}"
+    if state == "unreachable":
+        then = (f"the run goes on on {where}; pk remote attach {ident} follows it and copies its results back")
+        reason = f"lane unreachable for {_follow_seconds(settings)[1]:.0f} s while following the run (ssh)"
+        if rec["kind"] == "gate":
+            return _infra(root, settings, rec["lane"], rec["task_id"], rec["head"], rec["main"], reason, then)
+        _say(f"{reason}; exit {outcome.EXIT_RETRYABLE}; {then}")
+        return outcome.EXIT_RETRYABLE
+    if state != "done":
+        _drop_follow(root, rec["id"])
+        reason = ("the lane run ended without an exit status" if state == "gone"
+                  else "the lane has no such run (it never started, or its folder was removed)")
+        if rec["kind"] == "gate":
+            return _infra(root, settings, rec["lane"], rec["task_id"], rec["head"], rec["main"], reason,
+                          "nothing came back: run the gate again")
+        _say(f"{reason}; exit {outcome.EXIT_RETRYABLE}; nothing came back: run it again")
+        return outcome.EXIT_RETRYABLE
+    _DETACHED = {"id": rec["id"]}
+    try:
+        result = (_step_back(root, settings, rec, code) if rec["kind"] == "gate"
+                  else _run_back(settings, rec, code))
+    except KitError as exc:
+        raise KitError(f"{exc} (the run's results stay on {where}: pk remote attach {ident} copies them back)") \
+            from None
+    finally:
+        _DETACHED = None
+    _remote(settings, "\n".join([*_run_dir_lines(settings, rec["id"]), 'rm -rf "$d"']), capture=True)
+    _drop_follow(root, rec["id"])
+    return result
+
+
+def cmd_attach(args) -> int:
+    """`pk remote attach <ID|owner>` (0.10.0): follow again a detached run this checkout started (a gate by its task
+    ID, a run by its owner) and, when it ends, copy back what the command that started it would have."""
+    root = find_root()
+    settings = _settings(root, quiet=True)
+    found = [rec for rec in (_load_follow(root, f"{kind}-{args.name}") for kind in ("gate", "run")) if rec]
+    if not found:
+        raise KitError(f"no detached run of {args.name} is followed from this checkout (pk remote gate or pk remote "
+                       "run with remote.detach writes one)")
+    if len(found) > 1:
+        raise KitError(f"{args.name} names both a gate and a run; their records are {', '.join(r['id'] for r in found)}")
+    rec = found[0]
+    if args.forget:
+        _drop_follow(root, rec["id"])
+        _say(f"no longer following {rec['id']} from here; it is not stopped on {rec['host_var']}:{rec['lane']}")
+        return 0
+    on = _host_of(settings, rec)
+    _say(f"following {rec['id']} on {_label(on)}:{rec['lane']} (started {rec.get('started', '?')})")
+    return _follow_and_finish(root, on, rec)
 
 
 def _age(seconds: int) -> str:
@@ -1753,8 +2112,11 @@ def _under(rel: str, gets: list[str]) -> bool:
 def _left_evidence(settings: dict, where: str, shipped: list[str], gets: list[str]) -> list[str]:
     """The new untracked files under `program/evidence/` in a run's worktree on the lane that no `--get` path covers
     (0.9.1, R1558: a run's results record stayed on the lane unseen). One ssh call; [] when the listing fails."""
-    proc = _remote(settings, f"cd {_q(where)} || exit 3\n"
-                             "git ls-files -z -o --exclude-standard -- program/evidence", capture=True)
+    if _DETACHED is not None:  # 0.10.0: the listing the detached run kept
+        script = "\n".join([*_run_dir_lines(settings, _DETACHED["id"]), 'cat "$d/left.list" 2>/dev/null || exit 3'])
+    else:
+        script = f"cd {_q(where)} || exit 3\ngit ls-files -z -o --exclude-standard -- program/evidence"
+    proc = _remote(settings, script, capture=True)
     if proc.returncode != 0:
         return []
     found = [item for item in proc.stdout.decode("utf-8", "replace").split("\0") if item]
@@ -1796,12 +2158,21 @@ def cmd_run(args) -> int:
     shipped, deleted = _changed_files(wt)
     kit, kit_note = _lane_kit(wt, main_sha, f".worktrees/{name}", _worktree_kit_version(wt, shipped, deleted, head),
                               f"run {owner}")
+    detached = settings.get("detach") is not None  # 0.10.0
+    run_id = f"run-{owner}"
+    if detached and not args.dry_run:
+        _refuse_running(wt, settings, run_id)
     settings, lane, plan = _target(settings, "run", args.lane, args.host, args.size, args.dry_run)
     full = [*_prefix(settings, lane), *command]
     r = _q(f".worktrees/{name}")
+    gets_listing = ("for p in " + " ".join(_q(g) for g in gets)
+                    + "; do if [ -e \"$p\" ]; then find \"$p\" -type f -print0; fi; done")
+    left_listing = "git ls-files -z -o --exclude-standard -- program/evidence"
+    collect = [*([("gets", f".worktrees/{name}", gets_listing, False)] if gets else []),
+               ("left", f".worktrees/{name}", left_listing, True)]
     body = [
         *_clean_lines(settings, name),
-        *(_mark_lines(settings, name) if gets else []),
+        *(_mark_lines(settings, name) if gets and not detached else []),
         f"git fetch -q origin +refs/heads/main:refs/remotes/origin/main {_q(f'+refs/runs/{name}:refs/runs/{name}')}",
         "git checkout -q -f -B main origin/main",
         *_prune_lines(),
@@ -1817,7 +2188,7 @@ def cmd_run(args) -> int:
         *_prepare_lines(f".worktrees/{name}", head, kit),
         *_setup_lines(settings, "."),
         f"cd ./{_q(sub)}" if sub else ":",
-        "exec " + shlex.join(full),
+        *(_ending(full, collect) if detached else ["exec " + shlex.join(full)]),
     ]
     script = _lane_script(settings, lane, f"run-{owner}", main_sha, body, head[:12])
     if args.dry_run:
@@ -1834,14 +2205,24 @@ def cmd_run(args) -> int:
         return stopped
     _push(wt, settings, refspecs)
     _say(f"{owner} on {_label(settings)}:{lane} at {head[:12]}: {shlex.join(command)}")
+    rec = {"id": run_id, "kind": "run", "owner": owner, "wt": str(wt), "name": name, "lane": lane,
+           "host_var": settings["host_var"], "shipped": shipped, "gets": gets, "head": head, "main": main_sha}
+    if detached:
+        return _detached(wt, settings, rec, script, data)
     proc = _remote(settings, script, stdin=data)
+    return _run_back(settings, rec, proc.returncode)
+
+
+def _run_back(settings: dict, rec: dict, code: int) -> int:
+    """After `pk remote run` ended with `code`: say the evidence left on the lane and copy back the --get paths."""
+    wt, name, lane, shipped, gets = Path(rec["wt"]), rec["name"], rec["lane"], rec["shipped"], rec["gets"]
     where = f"{settings['base']}/{lane}/.worktrees/{name}"
     for rel in _left_evidence(settings, where, shipped, gets):  # 0.9.1 (R1558): said, never copied unasked
         _say(f"not copied back: {gate._show(rel)} (pk remote run --get {shlex.quote(rel)} brings it back)")
     if gets:
         listing = ("for p in " + " ".join(_q(g) for g in gets)
                    + "; do if [ -e \"$p\" ]; then find \"$p\" -type f -print0; fi; done")
-        found = _fetch_files(settings, where, listing, (f"{settings['base']}/{lane}", name))
+        found = _fetch_files(settings, where, listing, (f"{settings['base']}/{lane}", name), "gets")
         strays = [rel for rel, _ in found if not _under(rel, gets)]
         if strays:
             raise KitError(f"pk remote run: {gate._show(strays[0])} came back outside the --get paths; nothing copied")
@@ -1851,8 +2232,8 @@ def cmd_run(args) -> int:
         missing = [g for g in gets if not any(_under(rel, [g]) for rel, _ in found)]
         if missing:
             _say("not there on the lane: " + ", ".join(missing))
-    _say(f"exit {proc.returncode}")
-    return proc.returncode
+    _say(f"exit {code}")
+    return code
 
 
 # --- kept logs (0.7.6, KF-77) ---------------------------------------------------------------------------------
@@ -2010,6 +2391,11 @@ def configure(parser) -> None:
     run.add_argument("--dry-run", action="store_true", help=dry_help)
     run.add_argument("owner", help="who runs it (letters, digits, . _ -)")
     run.add_argument("rest", nargs=argparse.REMAINDER, metavar="-- command ...")
+    attach = actions.add_parser("attach", help="follow again a detached gate or run (remote.detach) this checkout "
+                                               "started, and copy back its results when it ends")
+    attach.add_argument("name", metavar="ID|owner", help="the task ID of a gate, or the owner of a run")
+    attach.add_argument("--forget", action="store_true",
+                        help="stop following it from here (the run itself goes on; nothing is copied back)")
     log = actions.add_parser("log", help="the kept logs of a task's failed gate steps on the lanes: list them, or grep, "
                                          "tail or copy back the newest (or --file)")
     log.add_argument("task_id", metavar="ID")
@@ -2024,7 +2410,7 @@ def configure(parser) -> None:
 
 def cmd_remote(args) -> int:
     return {"status": cmd_status, "doctor": cmd_doctor, "gate": cmd_gate, "plants": cmd_plants,
-            "run": cmd_run, "log": cmd_log}[args.action](args)
+            "run": cmd_run, "log": cmd_log, "attach": cmd_attach}[args.action](args)
 
 
 def register(add_command) -> None:

@@ -78,10 +78,14 @@ DECISIONS = ("accepted_development", "rejected")
 
 # --- the `evidence` section of checks.yaml (0.5.2) ---------------------------------------------------------------
 EVIDENCE_KEYS = ("plant_workers", "reuse_unchanged_code", "reuse_ignore", "reuse_compare", "step_timeout",
-                 "plan_reuse_test", "plant_row_seconds")
+                 "plan_reuse_test", "plant_row_seconds", "producer_reuse_test", "early_plants")
 STEP_TIMEOUT_FLOOR = 3600  # the evidence step's limit is never below this (seconds); evidence.step_timeout raises it
 PLANT_WORKERS_ENV = "PK_PLANT_WORKERS"  # overrides evidence.plant_workers; an explicit `workers=` overrides both
 GATE_TEST_ENV = "PK_GATE_TEST_RESULTS"  # the hand-back gate's test-step results, for `Evidence.reuse_gate_test`
+# 0.10.0: the producer run the gate starts beside its test step writes its planted-bug verdicts to the file this names
+# (and writes no record); the gate hands that file to the evidence step's producer through PK_GATE_PLANTS.
+EARLY_PLANTS_ENV = "PK_PLANTS_EARLY"
+GATE_PLANTS_ENV = "PK_GATE_PLANTS"
 MAX_WORKERS = 64
 JUDGED = ("parallel", "serial", "serial-recheck")  # a planted-bug row's optional `judged`, written by a parallel run
 # A sign that a test failed because of the machine, not the mutant: a pool verdict showing one is judged again alone.
@@ -130,6 +134,9 @@ def parse_config(value) -> dict:
     Absent means one worker, no reuse and no paths, which is how every program ran before 0.5.2, (0.5.5) no
     `step_timeout`: the gate scales the evidence step's limit from the last record (`gate.evidence_limit`), and
     (0.6.0, KF-33) `plan_reuse_test` false: the plan step runs every command of `## Exact Commands` itself.
+    From 0.10.0, `producer_reuse_test` (default false) lets the producer's `run_command` take the hand-back gate's
+    test-step result for a byte-identical argv run from the root, as `reuse_gate_test` does, and `early_plants`
+    (default false) has the gate judge the planted bugs beside its test step (`gate.EarlyPlants`).
     `plant_row_seconds` (0.6.0) is the seconds one row slot of `pk gate plants --chunk-seconds` takes when no
     plants record or results record of the program measured it; absent, the kit's default.
     """
@@ -150,11 +157,14 @@ def parse_config(value) -> dict:
         reuse = False
     if not isinstance(reuse, bool):
         raise KitError("checks.yaml: evidence.reuse_unchanged_code must be true or false")
-    plan_reuse = value.get("plan_reuse_test", False)
-    if plan_reuse is None:
-        plan_reuse = False
-    if not isinstance(plan_reuse, bool):
-        raise KitError("checks.yaml: evidence.plan_reuse_test must be true or false")
+    flags = {}
+    for key in ("plan_reuse_test", "producer_reuse_test", "early_plants"):  # 0.6.0; the last two 0.10.0
+        flag = value.get(key, False)
+        if flag is None:
+            flag = False
+        if not isinstance(flag, bool):
+            raise KitError(f"checks.yaml: evidence.{key} must be true or false")
+        flags[key] = flag
     limit = value.get("step_timeout")
     if limit is not None and not (isinstance(limit, int) and not isinstance(limit, bool)
                                   and limit >= STEP_TIMEOUT_FLOOR):
@@ -168,7 +178,7 @@ def parse_config(value) -> dict:
     return {"plant_workers": workers, "reuse_unchanged_code": reuse,
             "reuse_ignore": _config_paths(value.get("reuse_ignore"), "reuse_ignore", False),
             "reuse_compare": _config_paths(value.get("reuse_compare"), "reuse_compare", True),
-            "step_timeout": limit, "plan_reuse_test": plan_reuse, "plant_row_seconds": row_seconds}
+            "step_timeout": limit, "plant_row_seconds": row_seconds, **flags}
 
 
 def config_at(root, ref: str = "HEAD") -> dict:
@@ -529,8 +539,31 @@ class Evidence(_MirrorCleanup):
         is `{}` and `as_expected` is false: a field that could not be parsed is never "expected".
         """
         argv = _argv(argv, "command")
+        if _early():  # 0.10.0: the run beside the gate's test step judges planted bugs only
+            return self._early_row(label, argv, expect)
+        if cwd is None:  # 0.10.0: evidence.producer_reuse_test, said by the gate's test-step file
+            found = gate_test_output(self.root, self.head, argv, with_resumed=True, producer=True)
+            if found is not None:
+                return self._gate_row(label, argv, expect, parse, found)
         code, output = run_argv(argv, Path(cwd) if cwd is not None else self.root, timeout=timeout)
         record = self._command_record(label, argv, expect, parse, code, output)
+        self.commands.append(record)
+        return record
+
+    def _gate_row(self, label: str, argv: list[str], expect: int, parse, found: tuple) -> dict:
+        """The row of a command the gate's test step ran (0.5.2): `from_gate_step`, and the resumed time (0.8.0)."""
+        record = {**self._command_record(label, argv, expect, parse, *found[:2]), "from_gate_step": "test"}
+        if len(found) == 3:  # 0.8.0, KF-80: the gate resumed its test step from an earlier run of this tree
+            record["gate_step_resumed_at"] = found[2]
+        self.commands.append(record)
+        return record
+
+    def _early_row(self, label: str, argv: list[str], expect: int) -> dict:
+        """In the run beside the gate's test step (0.10.0) a command is not run: its row says it passed, so the
+        producer goes on to its planted bugs. That run never writes a record (`write` refuses), and the evidence step
+        runs the producer again for every command."""
+        record = {"label": label, "argv": argv, "exit": expect, "expected_exit": expect, "as_expected": True,
+                  "derived": {}, "output_sha256": sha256_bytes(b""), "output_tail": ""}
         self.commands.append(record)
         return record
 
@@ -570,14 +603,12 @@ class Evidence(_MirrorCleanup):
         `run_command`.
         """
         argv = _argv(argv, "command")
+        if _early():
+            return self._early_row(label, argv, expect)
         found = gate_test_output(self.root, self.head, argv, with_resumed=True)
         if found is None:
             return self.run_command(label, argv, expect=expect, parse=parse, timeout=timeout)
-        record = {**self._command_record(label, argv, expect, parse, *found[:2]), "from_gate_step": "test"}
-        if len(found) == 3:  # 0.8.0, KF-80: the gate resumed its test step from an earlier run of this tree
-            record["gate_step_resumed_at"] = found[2]
-        self.commands.append(record)
-        return record
+        return self._gate_row(label, argv, expect, parse, found)
 
     # --- planted bugs ----------------------------------------------------------
 
@@ -681,25 +712,107 @@ class Evidence(_MirrorCleanup):
         verdict, in its table position. `pk gate plants` judges deferred rows later, at this record's head, and
         writes `plants` records bound to it; QA's acceptance and the merge need every deferred row killed there.
         `planted_bugs_all_killed` counts the judged rows only. The self-test row still runs, on the first row's file.
+
+        Early verdicts (0.10.0, `evidence.early_plants`). In the run the gate starts beside its test step
+        (PK_PLANTS_EARLY set) the rows are judged as above, written to that file with the timing, and the run ends
+        (SystemExit 0) before any record. In the evidence step (PK_GATE_PLANTS naming that file) a killed row of the
+        same head, file, edit, build and test argv, and a self-test row that did not build, are taken with
+        `judged_early: true` (`_from_early`); every other row is judged here, so the verdicts are the serial ones.
         """
         rows = self._check_table(table)
         test = _argv(test, "test")
         build = _argv(build, "build") if build is not None else None
         count = plant_workers(self.root, workers)
         judged = [item for item in rows if not item["defer"]]
+        early = _early()
+        if early:
+            _write_early(Path(early).with_name(Path(early).name + ".started"), {"head": self.head})
+        taken, early_timing = self._from_early(rows, judged, build, test)
+        left = [item for item in judged if item["id"] not in taken]
         sweep_run_tmp()
         started = time.monotonic()
-        if count > 1:
-            found = _PlantPool(self, judged, build, test, timeout, count, first=rows[0]).run()
+        if left or SELF_TEST_ID not in taken:
+            if count > 1:
+                found = _PlantPool(self, left, build, test, timeout, count, first=rows[0]).run()
+            else:
+                found = self._serial_run(rows[0], left, build, test, timeout)
         else:
-            found = self._serial_run(rows[0], judged, build, test, timeout)
-        by_id = {row["id"]: row for row in found}
+            found = []
+        by_id = {**taken, **{row["id"]: row for row in found}}
         results = [self._deferred_row(item, build, test) if item["defer"] else by_id[item["id"]] for item in rows]
         results.append(by_id[SELF_TEST_ID])
-        self.planted_bugs_timing = {"seconds": round(time.monotonic() - started, 1), "rows": len(judged) + 1,
-                                    "workers": count}
+        seconds = round(time.monotonic() - started, 1)
+        if taken and early_timing is not None:  # the rows judged beside the gate's test step took that time too
+            seconds = round(seconds + early_timing["seconds"], 1)
+        self.planted_bugs_timing = {"seconds": seconds, "rows": len(judged) + 1, "workers": count}
         self.planted_bug_rows = results
+        if early:  # 0.10.0: the run beside the gate's test step stops here; its verdicts are all it gives
+            _write_early(Path(early), {"head": self.head, "root": str(self.root), "rows": results,
+                                       "timing": dict(self.planted_bugs_timing)})
+            print(f"plants beside the test step: {len(results)} row(s) judged, written for the evidence step",
+                  flush=True)
+            raise SystemExit(0)
         return results
+
+    def _from_early(self, rows: list[dict], judged: list[dict], build: list[str] | None,
+                    test: list[str]) -> tuple[dict[str, dict], dict | None]:
+        """({row id: row}, timing) of the verdicts the gate's run beside its test step gave (0.10.0, PK_GATE_PLANTS)
+        that this run takes: a killed row (and a self-test row that did not build) at this head, with the same file,
+        edit, build and test argv (the root the two runs had is the only difference allowed in an argv). Any other
+        row, a missing or unreadable file, or one of another head, is judged here as before. A taken row is this
+        run's row with the verdict of that run and `judged_early: true`."""
+        name = os.environ.get(GATE_PLANTS_ENV)
+        if not name or _early():
+            return {}, None
+        try:
+            data = read_json(Path(name))
+        except KitError:
+            return {}, None
+        if not isinstance(data, dict) or data.get("head") != self.head or not isinstance(data.get("root"), str) \
+                or not isinstance(data.get("rows"), list):
+            return {}, None
+        there, here = str(Path(data["root"]).resolve()), str(self.root)
+
+        def same(theirs, mine) -> bool:
+            if mine is None or theirs is None:
+                return mine is None and theirs is None
+            return isinstance(theirs, list) and [str(part).replace(there, "{root}") for part in theirs] == \
+                [part.replace(here, "{root}") for part in mine]
+
+        found = {row.get("id"): row for row in data["rows"] if isinstance(row, dict) and not is_deferred(row)}
+        taken: dict[str, dict] = {}
+        for item in judged:
+            row = found.get(item["id"])
+            if not (isinstance(row, dict) and row.get("killed") is True and row.get("builds") is True
+                    and row.get("kill_reason") == "test failed"):
+                continue
+            argv = test + item["test_args"]
+            if (row.get("path"), row.get("find"), row.get("replace")) != (item["path"], item["find"], item["replace"]) \
+                    or not same(row.get("build_argv"), build) or not same(row.get("test_argv"), argv):
+                continue
+            taken[item["id"]] = self._early_taken(row, item, build, argv)
+        first, row = rows[0], found.get(SELF_TEST_ID)
+        argv = test + first["test_args"]
+        if isinstance(row, dict) and row.get("builds") is False and row.get("killed") is False \
+                and row.get("kill_reason") == "build failed" and row.get("path") == first["path"] \
+                and same(row.get("build_argv"), build) and same(row.get("test_argv"), argv):
+            taken[SELF_TEST_ID] = self._early_taken(row, {"id": SELF_TEST_ID, "path": first["path"],
+                                                          "find": row.get("find"), "replace": row.get("replace")},
+                                                    build, argv)
+        if taken:
+            print(f"plants: {len(taken)} row(s) taken from the judging beside the gate's test step; "
+                  f"{len(judged) + 1 - len(taken)} judged now", flush=True)
+        timing = data.get("timing")
+        return taken, timing if isinstance(timing, dict) and isinstance(timing.get("seconds"), (int, float)) else None
+
+    def _early_taken(self, row: dict, item: dict, build: list[str] | None, argv: list[str]) -> dict:
+        taken = {"id": item["id"], "builds": row["builds"], "killed": row["killed"], "kill_reason": row["kill_reason"],
+                 "test_output_sha256": row.get("test_output_sha256", ""),
+                 **self._planted(item["path"], item["find"], item["replace"], build, argv)}
+        if row.get("judged") in JUDGED:
+            taken["judged"] = row["judged"]
+        taken["judged_early"] = True
+        return taken
 
     def _deferred_row(self, item: dict, build: list[str] | None, test: list[str]) -> dict:
         row = {"id": item["id"], "deferred": True,
@@ -897,6 +1010,9 @@ class Evidence(_MirrorCleanup):
         if path is not None:
             raise KitError("Evidence.write takes no path since program-kit 0.2.0: the record is appended to "
                            "program/evidence/<ID>/results/ and program/evidence/<ID>/latest.json points at it")
+        if _early():
+            raise KitError(f"{EARLY_PLANTS_ENV} is set: the run beside the gate's test step judges planted bugs only "
+                           "and writes no record")
         reasons: list[str] = []
         now_dirty = self._dirty_paths()
         head_now = git(self.root, "rev-parse", "HEAD")
@@ -1027,13 +1143,27 @@ def train_problems(train) -> list[str]:
                           "position: 1-based, main: 40-hex, tree: 40-hex}"]
 
 
-def gate_test_output(root, head: str, argv: list[str], with_resumed: bool = False) -> tuple | None:
+def _early() -> str | None:
+    """The verdict file of the run beside the gate's test step (0.10.0), or None for any other run."""
+    return os.environ.get(EARLY_PLANTS_ENV) or None
+
+
+def _write_early(path: Path, data: dict) -> None:
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def gate_test_output(root, head: str, argv: list[str], with_resumed: bool = False,
+                     producer: bool = False) -> tuple | None:
     """(exit, full output) of `argv` as the hand-back gate's test step ran it in `root` at `head`, or None.
 
     Read from the file PK_GATE_TEST_RESULTS names: `{"root", "head", "commands": [{"argv", "exit", "output"}]}`.
     No variable, an unreadable or malformed file, another root or head, or no byte-identical argv gives None, so
     the caller runs the command itself. A command the gate took from a mark of an earlier run (0.8.0, KF-80) carries
-    `resumed_at`; with `with_resumed` that time is a third item of the result.
+    `resumed_at`; with `with_resumed` that time is a third item of the result. With `producer` (0.10.0, a plain
+    `run_command`) the file must also say `producer_reuse: true`, which the gate writes when main's checks.yaml has
+    `evidence.producer_reuse_test`.
     """
     name = os.environ.get(GATE_TEST_ENV)
     if not name:
@@ -1044,6 +1174,8 @@ def gate_test_output(root, head: str, argv: list[str], with_resumed: bool = Fals
         return None
     if not isinstance(data, dict) or data.get("head") != head or not isinstance(data.get("root"), str) \
             or Path(data["root"]).resolve() != Path(root).resolve() or not isinstance(data.get("commands"), list):
+        return None
+    if producer and data.get("producer_reuse") is not True:
         return None
     scope = data.get("scope")
     if scope is not None and (not isinstance(scope, dict) or scope.get("mode") != "full"):
@@ -1521,6 +1653,8 @@ def validate_results(data) -> list[str]:
             bad(where, planted)
         if "judged" in row and row["judged"] not in JUDGED:
             bad(where, f"judged must be one of {', '.join(JUDGED)} (found {row['judged']!r})")
+        if "judged_early" in row and row["judged_early"] is not True:
+            bad(where, "judged_early must be true when present (0.10.0: judged beside the gate's test step)")
         shaped.append(row)
     selfs = [row for row in shaped if row["id"] == SELF_TEST_ID]
     bugs = [row for row in shaped if row["id"] != SELF_TEST_ID]
