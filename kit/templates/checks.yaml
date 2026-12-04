@@ -76,7 +76,10 @@ tiers:
 #                                 # identical command instead of running it again (default false)
 #     early_plants: true          # (0.10.0) the planted bugs are judged beside the test step, in a worktree of
 #                                 # the head, under PK_PLANTS_WRAP (remote.plants_wrap on a lane); the evidence
-#                                 # step takes the killed rows and judges the rest (default false)
+#                                 # step takes the killed rows and judges the rest. Off by default and
+#                                 # experimental: on a machine of 8 cores or fewer it competes with the tests
+#                                 # for CPU, which slowed the test step and caused test timeouts. Measure one
+#                                 # gate with it on an idle machine before you keep it.
 # Optional (0.6.0): files that merge as a union of both sides' lines when a task branch and main both changed
 # them (append-only lists, such as a migrations journal each side added an entry to). An entry is a path, a
 # directory or a glob, as for tiers. pk merge, the gates' trial merge, pk merge check and the late-work rule

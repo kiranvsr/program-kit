@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.10.2
+
+A guidance release: no behaviour changes. Two of the speed settings added in 0.10.0, running the test step part by part (`test_scope.parts`) and judging planted bugs beside the tests (`evidence.early_plants`), stay off unless you turn them on, and are now marked as experimental. On machines with 8 cores or fewer that also run other heavy work, they made the test step slower rather than faster and pushed some tests past their time limits. Leave them off, or measure one gate with each setting on its own, on an idle machine, before you keep it. The other 0.10 settings, reusing the test step's results in the producer (`evidence.producer_reuse_test`) and remote runs that survive a dropped connection (`remote.detach`), are unaffected and safe to keep on.
+
+### Upgrading from 0.10.1
+
+`sh install.sh /path/to/your-repo --upgrade`. Nothing in `program/` has to change. If you turned on `test_scope.parts` or `evidence.early_plants` and your gates slowed down or timed out, turn them off.
+
 ## 0.10.1
 
 A fix release for the test step run part by part. In 0.10.0, `test_scope.parts` started its parts all at once, up to `workers`, in the order your `list` command printed them, whereas `pnpm -r test` starts a package only after the workspace packages it depends on have finished. On a busy machine that could put a heavy part under peak load the moment the step began, so a test with a tight time budget could time out where it never did before. Now the parts can follow the same dependency order: a part starts only once the parts it depends on have ended, still at most `workers` at a time, and among the parts that are ready the one listed first starts first. Results are judged exactly as before: a failing part fails the step and is named, the parts that depend on it are not started, and each part's result is still kept for the PLAN commands and the producer.
