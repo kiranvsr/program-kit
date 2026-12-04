@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.11.0
+
+A new command, `pk evidence bind`, for an acceptance QA writes before the hand-back gate has finished, or before the task branch merges main. QA and the gate often run side by side, so QA can finish its review while the gate's results record does not exist yet; and a branch that merges main after the review moves to a new commit. In both cases the acceptance's `evidence_sha256` and `source_commit` must later be filled from the latest results record, and until now there was no command for it, so each review needed a one-off script and a manual check. `pk evidence bind <ID> <file> --reviewed <sha>` does it: it reads the task branch's latest results record with the usual integrity check, refuses it unless it is a passing record that `pk evidence accept` would take, and refuses unless everything after the commit QA reviewed is the task's own evidence and status files or a clean merge of main. A fix commit, or a merge whose conflict was resolved by hand, goes back to QA first. It then fills the two fields (and, with `--clear-blocked`, empties `blocked_by`), checks the file against the acceptance shape and saves it. It never runs `pk evidence accept` and never commits. `--reviewed` can be left out when the file already names the reviewed commit in `source_commit`; `--branch` names a branch other than `task/<ID>`. The QA brief and the execute playbook now say to use it instead of a script.
+
+### Turning it on
+
+| What | How |
+| --- | --- |
+| `pk evidence bind` | Nothing to turn on: the command is available after the upgrade. |
+
+### Upgrading from 0.10.2
+
+`sh install.sh /path/to/your-repo --upgrade`. Nothing in `program/` has to change.
+
 ## 0.10.2
 
 A guidance release: no behaviour changes. Two of the speed settings added in 0.10.0, running the test step part by part (`test_scope.parts`) and judging planted bugs beside the tests (`evidence.early_plants`), stay off unless you turn them on, and are now marked as experimental. On machines with 8 cores or fewer that also run other heavy work, they made the test step slower rather than faster and pushed some tests past their time limits. Leave them off, or measure one gate with each setting on its own, on an idle machine, before you keep it. The other 0.10 settings, reusing the test step's results in the producer (`evidence.producer_reuse_test`) and remote runs that survive a dropped connection (`remote.detach`), are unaffected and safe to keep on.
