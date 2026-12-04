@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.10.1
+
+A fix release for the test step run part by part. In 0.10.0, `test_scope.parts` started its parts all at once, up to `workers`, in the order your `list` command printed them, whereas `pnpm -r test` starts a package only after the workspace packages it depends on have finished. On a busy machine that could put a heavy part under peak load the moment the step began, so a test with a tight time budget could time out where it never did before. Now the parts can follow the same dependency order: a part starts only once the parts it depends on have ended, still at most `workers` at a time, and among the parts that are ready the one listed first starts first. Results are judged exactly as before: a failing part fails the step and is named, the parts that depend on it are not started, and each part's result is still kept for the PLAN commands and the producer.
+
+### How to give the order
+
+Each line your `list` command prints may name, after the part, the parts it depends on: `<part> <dep> <dep>...`, separated by spaces. A line with only the part's name works as in 0.10.0, so a list without dependencies changes nothing. A dependency that is not one of the listed parts, or a loop of dependencies, never fails the gate: the step prints one line saying the dependencies are not followed, and starts the parts in list order as 0.10.0 did. The `test parts:` line says `in dependency order` when they are followed.
+
+For a pnpm workspace, `test_scope.parts` can be:
+
+```yaml
+test_scope:
+  parts:
+    list: [node, -e, "<prints each workspace package that has a test script, then the workspace packages with tests it depends on>"]
+    run: [pnpm, --filter, '{part}', test]
+    workers: 4
+```
+
+### Upgrading from 0.10.0
+
+`sh install.sh /path/to/your-repo --upgrade`. Nothing in `program/` has to change, and records written before stay valid. To have the parts follow dependency order, make your `test_scope.parts.list` command print each part's dependencies on its line.
+
 ## 0.10.0
 
 This release makes a full gate much shorter and makes remote gates and runs survive a dropped connection. A full gate used to run the same test suites up to three times in a row (the test step, the PLAN's commands, then the producer) and only then judge the planted bugs, while the machine's other slots sat idle; now each suite runs once and the planted bugs are judged while the tests run. A remote gate or run used to be lost whenever the laptop's ssh session dropped, although the lane finished it; now the lane keeps it, the runner picks it up again, and nothing has to run twice. Everything is opt-in: a program that changes nothing in `program/checks.yaml` sees no difference.
