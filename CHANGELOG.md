@@ -1,5 +1,54 @@
 # Changelog
 
+## 0.10.0
+
+This release makes a full gate much shorter and makes remote gates and runs survive a dropped connection. A full gate used to run the same test suites up to three times in a row (the test step, the PLAN's commands, then the producer) and only then judge the planted bugs, while the machine's other slots sat idle; now each suite runs once and the planted bugs are judged while the tests run. A remote gate or run used to be lost whenever the laptop's ssh session dropped, although the lane finished it; now the lane keeps it, the runner picks it up again, and nothing has to run twice. Everything is opt-in: a program that changes nothing in `program/checks.yaml` sees no difference.
+
+### Each test suite runs once per gate
+
+- **The test step can run the suite part by part.** With `test_scope.parts`, when the test step runs the whole suite it asks your `list` command for the parts (for a pnpm workspace, the packages that have tests) and runs your `run` command once per part, `workers` at a time, instead of `test`. The step still runs every test `test` would, and fails on the first failing part, which it names. Because each part's result is kept on its own, later steps can use it.
+- **The PLAN's suite commands take the test step's result.** With `evidence.plan_reuse_test` already on, a PLAN command such as `pnpm --filter <package> test` that is one of the parts no longer runs again: the gate prints `step plan: <command> reused from the test step (exit 0)`. Before, only a command identical to the whole-suite command could be reused, so the PLAN's per-package suites ran a second time.
+- **The producer's commands take it too.** With `evidence.producer_reuse_test`, a producer's ordinary `run_command` for a command the test step ran takes that result, exactly as `reuse_gate_test` does, and the record says so (`from_gate_step: test`). Producers do not need to change to stop running the suites a third time.
+- **Nothing is weakened.** A part list that fails or lists nothing makes the step run `test` as one command and say so. An affected-only run is never split and never stands for the whole suite.
+
+### Planted bugs are judged while the tests run
+
+- **Judged beside the test step.** With `evidence.early_plants`, once the build and the compile check pass, the gate starts the producer's planted-bug judging in a separate worktree of the same commit, in the background, under the wrapper `PK_PLANTS_WRAP` names (on a lane, `remote.plants_wrap`, for example a second, smaller slot of the same machine). The test, scan, PLAN and other steps run meanwhile, so the judging no longer waits for them.
+- **The verdict is the one you always got.** The evidence step takes only the rows that were killed at the same commit with the same edit and commands, and judges every other row itself, alone, as before. A row that survived beside the tests is judged again, and still fails the gate if it survives. Taken rows are marked `judged_early: true` in the record.
+- **A failure stops it early.** If the test step (or any step beside it) fails, the background judging is stopped at once and the gate fails as before; if the judging was still waiting for its slot when the evidence step began, it is stopped and the evidence step judges every row. Each way it ends is one `step plants-early:` line in the gate output.
+
+### Remote gates and runs survive a dropped connection
+
+- **The lane keeps the run.** With `remote.detach`, `pk remote gate` and `pk remote run` start the step detached on the host and follow it with short ssh calls instead of one long session. The run goes on whatever happens to the laptop's connection, and its results are gathered on the host as soon as it ends.
+- **Dropped polls are retried.** A poll that fails is tried again, sooner first, then about once a minute, and the output says `did not answer; trying again (the run goes on there)` and `answers again after N s`. Only a host that stays unreachable past `unreachable_seconds` ends the command, with exit 75 and a note that the run is still going.
+- **Pick a run up again.** `pk remote attach <ID|owner>` follows a gate (by task ID) or a run (by owner) that this checkout started, after the laptop slept or the terminal closed, and copies back exactly what a normal finish does: the records, the gate outcome, the step marks, the failure digests and the `--get` files. `--forget` stops following one from here.
+- **Never twice at once.** Starting a gate or run while the same one is still going, or has ended without being copied back, is refused before anything is pushed, with the `pk remote attach` command that picks it up.
+
+### Turning it on
+
+| Setting in `program/checks.yaml` | What it turns on |
+| --- | --- |
+| `test_scope.parts: {list, run, workers}` | The test step runs the whole suite part by part, `workers` at a time, keeping each part's result |
+| `evidence.plan_reuse_test: true` | PLAN commands identical to a test-step command (now also a part) take its result |
+| `evidence.producer_reuse_test: true` | The producer's `run_command` takes the test step's result for an identical command |
+| `evidence.early_plants: true` | Planted bugs are judged beside the test step |
+| `remote.plants_wrap: [argv]` | The wrapper that judging runs under on a lane (for example a second slot) |
+| `remote.detach: true` (or `{unreachable_seconds, poll_seconds}`) | Remote gates and runs run detached and are followed by short polls; `pk remote attach` picks one up again |
+
+For a pnpm workspace, `test_scope.parts` can be:
+
+```yaml
+test_scope:
+  parts:
+    list: [node, -e, "<prints the name of each workspace package that has a test script>"]
+    run: [pnpm, --filter, '{part}', test]
+    workers: 4
+```
+
+### Upgrading from 0.9.1
+
+`sh install.sh /path/to/your-repo --upgrade`. Nothing in `program/` has to change, and records written before stay valid. To use what is new, add the settings above; to get the most from them, write PLAN commands and producer commands that are exactly one part's `run` command. Remote runs started by 0.9.1 are not followed by `pk remote attach`; only runs started with `remote.detach` on are.
+
 ## 0.9.1
 
 A fix release that keeps the hand-off short and the bookkeeping honest: the hand-off stays within its size budget, finished work drops out of it by itself, a placeholder no longer passes for an approval, and a remote run tells you about evidence it left behind.
