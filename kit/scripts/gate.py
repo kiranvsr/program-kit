@@ -380,23 +380,59 @@ def _parse_parts(value) -> dict | None:
     return {"list": list(listing), "run": list(run), "workers": workers}
 
 
-def part_commands(checks: dict, cwd: Path) -> tuple[list[tuple[list[str], int]] | None, list[str]]:
-    """(the test step's commands, the lines saying so) when it runs the full suite by `test_scope.parts` (0.10.0):
-    `run` once per part `list` prints, in that order, duplicates and blank lines dropped. None (and a line) when the
-    list command fails or lists nothing: the step then runs `test`, so the whole suite still runs."""
+def part_commands(checks: dict, cwd: Path) -> tuple[list[tuple[list[str], int]] | None, list[str],
+                                                   list[tuple[int, ...]] | None]:
+    """(the test step's commands, the lines saying so, each command's dependencies) when it runs the full suite by
+    `test_scope.parts` (0.10.0): `run` once per part `list` prints, in that order, duplicates and blank lines dropped.
+    None (and a line) when the list command fails or lists nothing: the step then runs `test`, so the whole suite
+    still runs.
+
+    0.10.1: a line is `<part> <dep> <dep>...` (whitespace-separated), the parts that must have ended before this one
+    starts, as `pnpm -r` waits for a package's workspace dependencies. The dependencies are the indexes of those
+    parts in the commands, or None when no line names one (exactly 0.10.0). A dependency that is not a listed part,
+    or a cycle, makes every part start in list order as in 0.10.0, with one line saying so; never a failure."""
     parts = (checks.get("test_scope") or {}).get("parts")
     plan = checks.get("test_run")
     if parts is None or (plan is not None and plan["mode"] != "full"):
-        return None, []
+        return None, [], None
     code, output = run_argv(parts["list"], cwd, timeout=PARTS_LIST_SECONDS)
-    names = list(dict.fromkeys(line.strip() for line in output.splitlines() if line.strip())) if code == 0 else []
+    rows = [line.split() for line in output.splitlines() if line.strip()] if code == 0 else []
+    needs: dict[str, list[str]] = {}
+    for name, *deps in rows:  # a part listed twice keeps its first place and the dependencies of both lines
+        mine = needs.setdefault(name, [])
+        mine.extend(dep for dep in dict.fromkeys(deps) if dep not in mine)
+    names = list(needs)
     if not names:
         why = f"{exit_text(code)}" if code != 0 else "it listed no part"
         return None, [f"test parts: {_show(' '.join(parts['list']))} gave none ({why}); the step runs test as one "
-                      "command"]
+                      "command"], None
     commands = [([part.replace(PART_MARK, name) for part in parts["run"]], 0) for name in names]
-    return commands, [f"test parts: {len(names)} part(s), {min(parts['workers'], len(names))} at once "
-                      f"(test_scope.parts): {_listed(names, 6)}"]
+    after, said = None, []
+    if any(needs.values()):
+        after, why = part_order(names, needs)
+        if after is None:
+            said = [f"test parts: dependencies not followed ({why}); the parts start in list order"]
+    order = ", in dependency order" if after is not None else ""
+    return commands, [f"test parts: {len(names)} part(s), {min(parts['workers'], len(names))} at once{order} "
+                      f"(test_scope.parts): {_listed(names, 6)}", *said], after
+
+
+def part_order(names: list[str], needs: dict[str, list[str]]) -> tuple[list[tuple[int, ...]] | None, str]:
+    """(each part's dependencies as indexes into `names`, "") or (None, why) when a dependency is not a listed part
+    or the dependencies form a cycle (0.10.1)."""
+    index = {name: at for at, name in enumerate(names)}
+    unknown = [f"{dep} (named by {name})" for name in names for dep in needs[name] if dep not in index]
+    if unknown:
+        return None, f"not a listed part: {_listed(unknown, 3)}"
+    after = [tuple(sorted({index[dep] for dep in needs[name]})) for name in names]
+    ended: set[int] = set()
+    while len(ended) < len(names):  # a part whose dependencies all end can end; none left means a cycle
+        ready = [at for at in range(len(names)) if at not in ended and set(after[at]) <= ended]
+        if not ready:
+            return None, ("a cycle: these parts could never start: "
+                         + _listed([n for at, n in enumerate(names) if at not in ended], 6))
+        ended.update(ready)
+    return after, ""
 
 
 def _render(argv: list[str], base: str, always: list[str]) -> list[str]:
@@ -1059,7 +1095,8 @@ def _fail(step: str, argv: list[str], code: int, output: str) -> None:
 
 def _step_lines(step: str, commands: list[tuple[list[str], int]], cwd: Path, env: dict | None = None,
                 sink: list | None = None, timeout: int = STEP_TIMEOUT,
-                recorded: list | None = None, workers: int = 1) -> tuple[bool, list[str]]:
+                recorded: list | None = None, workers: int = 1,
+                after: list[tuple[int, ...]] | None = None) -> tuple[bool, list[str]]:
     """Run (argv, expected exit) pairs in order; return (passed, the lines to print) without printing.
 
     Output tail lines are indented with `    | ` so a command can never print a line that looks like
@@ -1067,12 +1104,13 @@ def _step_lines(step: str, commands: list[tuple[list[str], int]], cwd: Path, env
     `{argv, exit, output}` of every command run (the test step's, for `Evidence.reuse_gate_test`). `recorded`
     (0.6.0, KF-33: the plan step with `evidence.plan_reuse_test`) is such a list from the test step of this gate
     run, in the same `cwd`: a command whose argv equals one there is not run again; its recorded exit and output
-    are judged against this command's own expected exit, and a line says so.
+    are judged against this command's own expected exit, and a line says so. `after` (0.10.1, `part_commands`):
+    each command's dependencies, the indexes of the commands that must have ended before it starts.
     """
     if not commands:
         return True, []
-    if workers > 1 and len(commands) > 1 and not recorded:
-        return _concurrent_lines(step, commands, cwd, env, sink, timeout, workers)
+    if (workers > 1 and len(commands) > 1 or after) and not recorded:
+        return _concurrent_lines(step, commands, cwd, env, sink, timeout, workers, after)
     lines = []
     for argv, expect in commands:
         found = next((item for item in recorded or () if item["argv"] == list(argv)), None)
@@ -1099,15 +1137,21 @@ def _step_lines(step: str, commands: list[tuple[list[str], int]], cwd: Path, env
 
 
 def _concurrent_lines(step: str, commands: list[tuple[list[str], int]], cwd: Path, env: dict | None,
-                      sink: list | None, timeout: int, workers: int) -> tuple[bool, list[str]]:
+                      sink: list | None, timeout: int, workers: int,
+                      after: list[tuple[int, ...]] | None = None) -> tuple[bool, list[str]]:
     """`_step_lines` with up to `workers` commands at once (0.10.0, test_scope.parts). Judged in list order, as the
     serial run judges them: the first command in that order that did not exit as expected fails the step and is the
     one printed. Once one fails, the commands not started yet are not started (the serial run would not run them);
-    `sink` gets the entries of those that ran, in list order."""
-    from concurrent.futures import ThreadPoolExecutor
+    `sink` gets the entries of those that ran, in list order.
+
+    0.10.1: with `after`, a command starts only once every command it depends on has ended, as `pnpm -r` starts a
+    package once its workspace dependencies are done; among the commands ready, the first in list order starts
+    first. Without it every command is ready from the start (0.10.0). `part_order` has refused a cycle."""
+    from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
     stop = threading.Event()
     results: list = [None] * len(commands)
+    needs = [set(deps) for deps in after] if after else [set() for _ in commands]
 
     def work(index: int) -> None:
         argv, expect = commands[index]
@@ -1120,9 +1164,19 @@ def _concurrent_lines(step: str, commands: list[tuple[list[str], int]], cwd: Pat
         if code != expect:
             stop.set()
 
+    waiting, running, ended = list(range(len(commands))), {}, set()
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix=f"pk-gate-{step}") as pool:
-        for future in [pool.submit(work, index) for index in range(len(commands))]:
-            future.result()
+        while True:
+            ready = [at for at in waiting if needs[at] <= ended] if not stop.is_set() else []
+            for index in ready[:workers - len(running)]:
+                waiting.remove(index)
+                running[pool.submit(work, index)] = index
+            if not running:
+                break
+            finished, _ = wait(running, return_when=FIRST_COMPLETED)
+            for future in finished:
+                ended.add(running.pop(future))
+                future.result()
     for (argv, expect), result in zip(commands, results):
         if result is None:
             continue
@@ -1147,7 +1201,7 @@ _RESUME: dict | None = None  # 0.8.0, KF-80: {task, tree, common, wt} while a ha
 
 def _marked_step(step: str, commands: list[tuple[list[str], int]], cwd: Path, *, task_id: str, tree: dict,
                  sink: list | None = None, timeout: int = STEP_TIMEOUT, where: str = "local",
-                 workers: int = 1) -> tuple[bool, list[str]]:
+                 workers: int = 1, after: list[tuple[int, ...]] | None = None) -> tuple[bool, list[str]]:
     """`_step_lines`, except that a step with a mark (`stepmarks`) is not run again (0.8.0, KF-80).
 
     Used only with `gate_runs.resume_passed_steps`, for a step in `stepmarks.RESUMABLE`, when `cwd` and the task
@@ -1158,7 +1212,7 @@ def _marked_step(step: str, commands: list[tuple[list[str], int]], cwd: Path, *,
     """
     state = _RESUME
     if state is None or step not in stepmarks.RESUMABLE or not commands:
-        return _step_lines(step, commands, cwd, sink=sink, timeout=timeout, workers=workers)
+        return _step_lines(step, commands, cwd, sink=sink, timeout=timeout, workers=workers, after=after)
 
     def clean() -> bool:  # the trial merge is the staged result of a merge: only its working files must be clean
         return stepmarks.is_clean(cwd, staged_ok=Path(cwd) != Path(state["wt"])) and stepmarks.is_clean(state["wt"])
@@ -1172,7 +1226,7 @@ def _marked_step(step: str, commands: list[tuple[list[str], int]], cwd: Path, *,
                 sink.extend({**entry, "resumed_at": mark["at"]} for entry in mark["entries"])
             return True, [f"step {step}: passed earlier on this tree ({mark['where']}, {mark['at']}); not run again"]
     mine: list = []
-    passed, lines = _step_lines(step, commands, cwd, sink=mine, timeout=timeout, workers=workers)
+    passed, lines = _step_lines(step, commands, cwd, sink=mine, timeout=timeout, workers=workers, after=after)
     if sink is not None:
         sink.extend(mine)
     if passed and before and clean() and stepmarks.head(state["wt"]) == tree["head"]:  # not after the branch moved
@@ -1292,16 +1346,16 @@ def _gate_step(step: str, checks: dict, cwd: Path, sink: list | None,
     commands, timeout = _step_commands(checks, step), step_limit(checks, step)
     if step == "test" and (checks.get("test_run") or {}).get("mode") == "none":
         return True, ["step test: no package changed; nothing run"]
-    said, workers = [], 1
+    said, workers, after = [], 1, None
     if step == "test":  # 0.10.0: the full suite part by part, each part's result kept on its own
-        parted, said = part_commands(checks, cwd)
+        parted, said, after = part_commands(checks, cwd)  # 0.10.1: in dependency order when the list gives one
         if parted is not None:
             commands, workers = parted, checks["test_scope"]["parts"]["workers"]
     if _RESUME is None or _RESUME[tree] is None:
-        passed, lines = _step_lines(step, commands, cwd, sink=sink, timeout=timeout, workers=workers)
+        passed, lines = _step_lines(step, commands, cwd, sink=sink, timeout=timeout, workers=workers, after=after)
     else:
         passed, lines = _marked_step(step, commands, cwd, task_id=_RESUME["task"], tree=_RESUME[tree], sink=sink,
-                                     timeout=timeout, where=stepmarks.where(), workers=workers)
+                                     timeout=timeout, where=stepmarks.where(), workers=workers, after=after)
     return passed, [*said, *lines]
 
 

@@ -1,10 +1,14 @@
 """Shorter gates (0.10.0): the test step part by part (`test_scope.parts`), the producer's own commands served by the
 test step (`evidence.producer_reuse_test`) and the planted bugs judged beside the test step (`evidence.early_plants`).
-Each check stays as strict: the same commands run, a failure in any branch fails the gate."""
+Each check stays as strict: the same commands run, a failure in any branch fails the gate. 0.10.1: the parts follow
+the dependency order their `list` lines give (`<part> <dep> <dep>...`)."""
 import _paths  # noqa: F401  (must come first: puts kit/scripts/ on sys.path)
+import json
 import os
+import tempfile
 import time
 import unittest
+from pathlib import Path
 
 import gate
 from common import KitError
@@ -175,6 +179,93 @@ class EarlyPlants(SpeedBase):
         self.assertIn("1 killed; the evidence step takes the killed rows and judges the rest", out)
         self.assertIn("FAILED: evidence", out)
         self.assertIn("planted_bugs_all_killed: is not true (a planted bug survived)", out)
+
+
+# A fake part: logs `start <name>`, sleeps, logs `end <name>`, exits as `plan.json` says ({name: [seconds, exit]}).
+FAKE_PART = ("import json, sys, time\nfrom pathlib import Path\nhere = Path(sys.argv[0]).parent\nname = sys.argv[1]\n"
+             "seconds, code = json.loads((here / 'plan.json').read_text()).get(name, [0, 0])\n"
+             "def log(word):\n    with open(here / 'log', 'a') as out:\n        out.write(f'{word} {name}\\n')\n"
+             "log('start')\ntime.sleep(seconds)\nlog('end')\nsys.exit(code)\n")
+
+
+class PartsOrder(unittest.TestCase):
+    """0.10.1: a part starts only once the parts its `list` line names have ended, `workers` at a time, the ready ones
+    in list order; an unknown dependency or a cycle falls back to 0.10.0's list order with one line."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name).resolve()
+        (self.dir / "part.py").write_text(FAKE_PART)
+        times = mock.patch.dict(gate._TIMES, {})
+        times.start()
+        self.addCleanup(times.stop)
+
+    def step(self, lines, plan=None, workers=4):
+        (self.dir / "plan.json").write_text(json.dumps(plan or {}))
+        (self.dir / "log").unlink(missing_ok=True)
+        listing = [PY, "-c", "print(" + repr("\n".join(lines)) + ")"]
+        checks = {"test": [["unit"]], "test_scope": gate._parse_test_scope(
+            {"parts": {"list": listing, "run": [PY, str(self.dir / "part.py"), "{part}"], "workers": workers}})}
+        sink = []
+        passed, out = gate._gate_step("test", checks, self.dir, sink)
+        log = (self.dir / "log").read_text().splitlines() if (self.dir / "log").exists() else []
+        return passed, out, log, [entry["argv"][-1] for entry in sink]
+
+    def test_a_part_starts_only_after_the_parts_it_depends_on_have_ended(self):
+        passed, out, log, kept = self.step(["app lib core", "lib core", "core", "tool"],
+                                           {"core": [0.6, 0], "lib": [0.3, 0], "tool": [0.1, 0]})
+        self.assertTrue(passed, out)
+        self.assertEqual(out[0], "test parts: 4 part(s), 4 at once, in dependency order (test_scope.parts): "
+                                 "app, lib, core, tool")
+        self.assertEqual(out[-1], "step test: ok")
+        self.assertLess(log.index("end core"), log.index("start lib"))
+        self.assertLess(log.index("end lib"), log.index("start app"))
+        self.assertLess(log.index("start tool"), log.index("end core"))  # still at once: tool waits for nothing
+        self.assertEqual(kept, ["app", "lib", "core", "tool"])  # each part's result kept, in list order
+
+    def test_the_ready_parts_start_in_list_order_and_workers_still_caps_them(self):
+        passed, out, log, _ = self.step(["c a", "b", "a"], workers=1)
+        self.assertTrue(passed, out)
+        self.assertEqual([ln for ln in log if ln.startswith("start")], ["start b", "start a", "start c"])
+        passed, out, log, _ = self.step(["d a b c", "a", "b", "c"], {"a": [0.3, 0], "b": [0.3, 0]}, workers=2)
+        starts = [ln for ln in log if ln.startswith("start")]
+        self.assertTrue(passed, out)
+        self.assertEqual((sorted(starts[:2]), starts[2:]), (["start a", "start b"], ["start c", "start d"]))
+        self.assertLess(log.index("end a"), log.index("start c"))  # two at once: c waits for a slot
+
+    def test_a_failing_part_fails_the_step_is_named_and_its_dependents_never_start(self):
+        passed, out, log, kept = self.step(["app lib", "lib", "tool"], {"lib": [0.2, 1], "tool": [0.5, 0]})
+        self.assertFalse(passed, out)
+        self.assertIn(f"FAILED: test {PY} {self.dir / 'part.py'} lib (exit 1)", out)
+        self.assertNotIn("start app", log)
+        self.assertIn("end tool", log)  # a part already started runs to its end, as in 0.10.0
+        self.assertEqual(kept, ["lib", "tool"])
+
+    def test_a_cycle_or_an_unknown_dependency_falls_back_to_list_order_with_one_line(self):
+        for lines, why in ((["a b", "b a", "c"], "a cycle: these parts could never start: a, b"),
+                           (["a zzz", "b", "c"], "not a listed part: zzz (named by a)")):
+            with self.subTest(lines=lines):
+                passed, out, log, kept = self.step(lines, {"a": [0.3, 0], "b": [0.3, 0], "c": [0.3, 0]})
+                self.assertTrue(passed, out)
+                self.assertEqual(out[:2], ["test parts: 3 part(s), 3 at once (test_scope.parts): a, b, c",
+                                           f"test parts: dependencies not followed ({why}); the parts start in "
+                                           "list order"])
+                self.assertEqual(sorted(log[:3]), ["start a", "start b", "start c"])  # all at once, as 0.10.0
+                self.assertEqual(kept, ["a", "b", "c"])
+
+    def test_lines_without_dependencies_run_exactly_as_in_0_10_0(self):
+        listing = [PY, "-c", "print('b\\n\\na\\nb\\n c ')"]
+        checks = {"test_scope": gate._parse_test_scope({"parts": {"list": listing, "run": ["t", "{part}"],
+                                                                  "workers": 2}})}
+        self.assertEqual(gate.part_commands(checks, self.dir),
+                         ([(["t", "b"], 0), (["t", "a"], 0), (["t", "c"], 0)],
+                          ["test parts: 3 part(s), 2 at once (test_scope.parts): b, a, c"], None))
+        passed, out, log, kept = self.step(["b", "a", "c"], {"b": [0.4, 0], "a": [0.4, 0]}, workers=2)
+        self.assertTrue(passed, out)
+        self.assertEqual(out, ["test parts: 3 part(s), 2 at once (test_scope.parts): b, a, c", "step test: ok"])
+        self.assertEqual(sorted(log[:2]), ["start a", "start b"])
+        self.assertEqual(kept, ["b", "a", "c"])
 
 
 if __name__ == "__main__":
