@@ -40,7 +40,7 @@ import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 
-from common import KitError, git, new_file, read_json, sha256_bytes, write_json
+from common import KitError, drop_bom, git, new_file, read_json, sha256_bytes, write_json
 
 SCHEMA_VERSION = 1
 KINDS = ("results", "acceptance")  # the kinds whose latest record a pointer names
@@ -197,14 +197,49 @@ def parse(rel: str, raw: bytes, digest: str | None = None) -> dict:
     return data
 
 
-def load(root, rel: str, digest: str | None = None) -> dict:
-    """The record at `rel` in the checkout at `root`, checked against its name (and `digest`)."""
+def load(root, rel: str, digest: str | None = None, ref: str | None = None) -> dict:
+    """The record at `rel` in the checkout at `root` (or, with `ref`, committed at that commit of the repository at
+    `root`: 0.11.0), checked against its name (and `digest`)."""
     check_rel(rel)
+    if ref is not None:
+        raw = blob_at(root, ref, rel)
+        if raw is None:
+            raise KitError(f"evidence record {rel} is missing at {ref}")
+        return parse(rel, raw, digest)
     try:
         raw = (Path(root) / rel).read_bytes()
     except OSError as exc:
         raise KitError(f"evidence record {rel} is missing: {exc.strerror or exc}") from exc
     return parse(rel, raw, digest)
+
+
+def blob_at(root, ref: str, rel: str) -> bytes | None:
+    """The exact bytes of the file `rel` committed at `ref` in the repository at `root`, or None when there is none
+    (0.11.0: the store's readers take a commit as well as a checkout)."""
+    import subprocess
+
+    try:
+        proc = subprocess.run(["git", "-C", str(root), "cat-file", "blob", f"{ref}:{rel}"], capture_output=True)
+    except (OSError, ValueError) as exc:
+        raise KitError(f"cannot run git: {exc}") from exc
+    return proc.stdout if proc.returncode == 0 else None
+
+
+def _pointer_data(root, task_id: str, ref: str | None):
+    """(the parsed JSON of the task's pointer, where it was read) in the checkout at `root` or at `ref`; (None, where)
+    when the task has none."""
+    rel = pointer_path(task_id)
+    if ref is None:
+        path = Path(root) / rel
+        return (read_json(path) if path.exists() else None), rel
+    where = f"{rel} at {ref}"
+    raw = blob_at(root, ref, rel)
+    if raw is None:
+        return None, where
+    try:
+        return json.loads(drop_bom(raw.decode("utf-8"))), where
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+        raise KitError(f"{where}: invalid JSON: {' '.join(str(exc).split())}") from exc
 
 
 # --- the pointers ---------------------------------------------------------------------
@@ -285,25 +320,23 @@ def pointer_from_text(text: str, task_id: str, where: str) -> dict:
         raise KitError(f"{where}: invalid JSON: {exc}") from exc
 
 
-def read_pointer(root, task_id: str) -> dict:
-    """{kind: entry} of the task's pointer in the checkout at `root`; {} when the task has none."""
-    rel = pointer_path(task_id)
-    path = Path(root) / rel
-    if not path.exists():
+def read_pointer(root, task_id: str, ref: str | None = None) -> dict:
+    """{kind: entry} of the task's pointer in the checkout at `root` (or committed at `ref`); {} when the task has
+    none."""
+    data, where = _pointer_data(root, task_id, ref)
+    if data is None:
         return {}
-    return parse_pointer(read_json(path), task_id, rel)
+    return parse_pointer(data, task_id, where)
 
 
-def read_plants(root, task_id: str) -> list[dict]:
-    """The pointer's `plants` list of the task in the checkout at `root` (each {digest, path, part_of, head,
-    produced_at}); [] when the pointer has none or the task has no pointer."""
-    rel = pointer_path(task_id)
-    path = Path(root) / rel
-    if not path.exists():
+def read_plants(root, task_id: str, ref: str | None = None) -> list[dict]:
+    """The pointer's `plants` list of the task in the checkout at `root` (or committed at `ref`), each {digest, path,
+    part_of, head, produced_at}; [] when the pointer has none or the task has no pointer."""
+    data, where = _pointer_data(root, task_id, ref)
+    if data is None:
         return []
-    data = read_json(path)
-    parse_pointer(data, task_id, rel)
-    return _parse_plants(data, task_id, rel)
+    parse_pointer(data, task_id, where)
+    return _parse_plants(data, task_id, where)
 
 
 def plants_from_text(text: str, task_id: str, where: str) -> list[dict]:

@@ -47,7 +47,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Callable, Iterator
 
 import store
-from common import KitError, find_root, git, read_json, run_argv, sha256_bytes, utc_now
+from common import KitError, find_root, git, read_json, run_argv, sha256_bytes, utc_now, write_json
 from register import GATE_ID
 
 SELF_TEST_ID = "self-test-noncompiling"
@@ -1883,24 +1883,26 @@ def validate_plants(data) -> list[str]:
     return problems
 
 
-def plants_chain(root, entry: dict, data: dict) -> dict[str, str]:
+def plants_chain(root, entry: dict, data: dict, ref: str | None = None) -> dict[str, str]:
     """{results digest: head} of the record `entry` names and every record it reused, in turn (`reused_from`).
 
     A plants record bound to any of them counts for the record: a reuse copies the planted-bug rows of a record
-    whose code is byte-identical (0.5.2), so a verdict judged on that code holds for the new record too (0.5.3)."""
+    whose code is byte-identical (0.5.2), so a verdict judged on that code holds for the new record too (0.5.3).
+    The records are read from the checkout at `root`, or as committed at `ref` (0.11.0)."""
     chain = {entry["digest"]: data.get("head")}
     current = data
     while isinstance(current.get("reused_from"), dict) and len(chain) < 1000:
         source = current["reused_from"]
         if source.get("digest") in chain:
             break
-        current = store.load(root, source["path"], source["digest"])
+        current = store.load(root, source["path"], source["digest"], ref)
         chain[source["digest"]] = current.get("head")
     return chain
 
 
-def plants_coverage(root, task_id: str, entry: dict, data: dict) -> dict:
-    """How far the `plants` records of the checkout at `root` cover the deferred rows of a results record.
+def plants_coverage(root, task_id: str, entry: dict, data: dict, ref: str | None = None) -> dict:
+    """How far the `plants` records of the checkout at `root` (or, with `ref`, committed at that commit: 0.11.0)
+    cover the deferred rows of a results record.
 
     {deferred: [ids], killed: {id: plants path}, survived: {id: (plants path, kill_reason)}, pending: [ids],
     problems: [...]}. A row counts as killed when a plants record listed in the task's pointer, bound by `part_of`
@@ -1912,8 +1914,8 @@ def plants_coverage(root, task_id: str, entry: dict, data: dict) -> dict:
     if not deferred:
         return found
     try:
-        chain = plants_chain(root, entry, data)
-        items = store.read_plants(root, task_id)
+        chain = plants_chain(root, entry, data, ref)
+        items = store.read_plants(root, task_id, ref)
     except KitError as exc:
         found["problems"].append(" ".join(str(exc).split()))
         items, chain = [], {}
@@ -1921,7 +1923,7 @@ def plants_coverage(root, task_id: str, entry: dict, data: dict) -> dict:
         if item["part_of"] not in chain:
             continue
         try:
-            record = store.load(root, item["path"], item["digest"])
+            record = store.load(root, item["path"], item["digest"], ref)
         except KitError as exc:
             found["problems"].append(" ".join(str(exc).split()))
             continue
@@ -1955,10 +1957,11 @@ def _listed(ids: list[str], shown: int = 20) -> str:
     return ", ".join(ids[:shown]) + (f" and {len(ids) - shown} more" if len(ids) > shown else "")
 
 
-def coverage_problem(root, task_id: str, entry: dict, data: dict) -> str | None:
+def coverage_problem(root, task_id: str, entry: dict, data: dict, ref: str | None = None) -> str | None:
     """Why the deferred planted-bug rows of the results record `entry` are not all killed in `plants` records, naming
-    the missing and surviving rows and the command that judges them; None when complete (or none was deferred)."""
-    found = plants_coverage(root, task_id, entry, data)
+    the missing and surviving rows and the command that judges them; None when complete (or none was deferred).
+    The plants records are read from the checkout at `root`, or as committed at `ref` (0.11.0)."""
+    found = plants_coverage(root, task_id, entry, data, ref)
     if found["problems"]:
         return f"{task_id}: the plants records cannot be read: {found['problems'][0]}"
     if not found["pending"]:
@@ -2202,6 +2205,36 @@ def reference_lines(root, references, commit: str) -> list[str]:
             for item in references if isinstance(item, dict)]
 
 
+def latest_results(root, task_id: str, ref: str | None = None) -> tuple[dict, dict]:
+    """(pointer entry, record) of the task's latest results record, read through the store with its integrity check:
+    from the checkout at `root`, or as committed at the commit `ref` (0.11.0, `pk evidence bind`). KitError when the
+    pointer names none or the record does not read."""
+    if ref is None:
+        found = store.load_latest(root, task_id, "results")
+    else:
+        entry = store.read_pointer(root, task_id, ref).get("results")
+        found = None if entry is None else (entry, store.load(root, entry["path"], entry["digest"], ref))
+    if found is None:
+        raise KitError(f"{task_id} has no results record in {store.pointer_path(task_id)}"
+                       + (f" at {ref}" if ref is not None else ""))
+    return found
+
+
+def development_problem(root, task_id: str, entry: dict, record: dict, tip: str, late: Callable[[], str | None],
+                        ref: str | None = None) -> tuple[str | None, list[str]]:
+    """(why `pk evidence accept` refuses an accepted_development acceptance of the latest results record `entry`
+    names, or None; the train notes it prints). The one rule `pk evidence accept` and `pk evidence bind` share
+    (0.11.0): every deferred planted-bug row has a killed verdict in a plants record (read from the checkout, or at
+    `ref`), `late()` finds no unreviewed work, and the record's train, if any, still holds at the branch tip `tip`."""
+    import trains  # late: keeps the module graph flat (0.9.0)
+
+    problem = coverage_problem(root, task_id, entry, record, ref) or late()
+    if problem:
+        return problem, []
+    refusals, notes = trains.problems(root, task_id, record, tip, strict=False)
+    return ("; ".join(refusals) if refusals else None), notes
+
+
 def accept(root, task_id: str, data) -> dict:
     """Append an acceptance record for `task_id` and point the task's pointer at it; refuse one that does not bind the
     latest results record (by digest and by its head). A re-acceptance after a refresh appends again; nothing is
@@ -2211,10 +2244,7 @@ def accept(root, task_id: str, data) -> dict:
         raise KitError("; ".join(problems))
     if data["task_id"] != task_id:
         raise KitError(f"acceptance names task {data['task_id']}, not {task_id}")
-    found = store.load_latest(root, task_id, "results")
-    if found is None:
-        raise KitError(f"{task_id} has no results record in {store.pointer_path(task_id)}")
-    entry, record = found
+    entry, record = latest_results(root, task_id)
     if data["evidence_sha256"] != entry["digest"]:
         raise KitError(f"acceptance does not bind the latest results record: it binds {data['evidence_sha256']}, "
                        f"the latest is {entry['digest']}")
@@ -2228,15 +2258,12 @@ def accept(root, task_id: str, data) -> dict:
                            f"files (its status, latest.json, report.md, results/, acceptance/, plants/): {late}")
     if data["decision"] == "accepted_development":
         import latework  # late: keeps the module graph flat
-        import trains  # late, likewise (0.9.0)
 
-        problem = coverage_problem(root, task_id, entry, record) \
-            or latework.early_problem(root, task_id, str(record.get("head")), "pk evidence accept")
+        problem, notes = development_problem(
+            root, task_id, entry, record, git(root, "rev-parse", "HEAD"),
+            lambda: latework.early_problem(root, task_id, str(record.get("head")), "pk evidence accept"))
         if problem:
             raise KitError(problem)
-        refusals, notes = trains.problems(root, task_id, record, git(root, "rev-parse", "HEAD"), strict=False)
-        if refusals:
-            raise KitError("; ".join(refusals))
         for note in notes:
             print(f"note: {note}", file=sys.stderr)
     return store.record(root, task_id, "acceptance", data)
@@ -2273,6 +2300,100 @@ def _accept(args) -> int:
             raise KitError(f"{exc} (the acceptance is appended; fix that, then run: pk status set {args.task_id} done "
                            "--role qa)") from exc
         print(f"{record['task_id']}: {record['status']}")
+    return 0
+
+
+def _commit(root: Path, rev: str, what: str) -> str:
+    """The full SHA of the commit `rev` names; KitError naming `what` when it names none."""
+    if not isinstance(rev, str) or not rev or rev.startswith("-"):
+        raise KitError(f"{what}: not a usable revision: {rev!r}")
+    try:
+        return git(root, "rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}")
+    except KitError:
+        raise KitError(f"{what}: {rev} names no commit here") from None
+
+
+def bind(root, task_id: str, data: dict, branch: str | None = None, reviewed: str | None = None,
+         clear_blocked: bool = False) -> dict:
+    """`data`, QA's acceptance, bound to the latest results record of the task branch (0.11.0): its
+    `evidence_sha256` and `source_commit` set to that record's digest and head (and `blocked_by` emptied with
+    `clear_blocked`), checked against the acceptance schema. Returns the bound acceptance; writes nothing.
+
+    QA may review before the gate's record lands, or the branch may merge main after the review. The record, read
+    from the branch through the store with its integrity check, must be one `pk evidence accept` would take as the
+    latest passing record: it passes the hand-back gate's rules (`gate_problems`, as `pk status set <ID> done`
+    applies them) and `development_problem`, accept's own rule, holds at the branch tip. The work QA reviewed
+    (`reviewed`, by default the acceptance's own `source_commit`) must stand for both the record's head and the
+    branch tip by `latework.source_problem`: a clean merge of main, the task's status and evidence files pass; a fix
+    commit or a merge resolved by hand does not.
+    """
+    import latework  # late: keeps the module graph flat
+
+    root = Path(root)
+    store.check_task(task_id)
+    if not isinstance(data, dict):
+        raise KitError("the acceptance must be a JSON object")
+    if data.get("task_id") != task_id:
+        raise KitError(f"the acceptance names task {data.get('task_id')!r}, not {task_id}")
+    branch = branch or f"task/{task_id}"
+    tip = _commit(root, branch, "--branch")
+    given = reviewed if reviewed is not None else data.get("source_commit")
+    if not given:
+        raise KitError("name the commit QA reviewed with --reviewed <sha> (the acceptance's source_commit is empty)")
+    reviewed = _commit(root, given, "--reviewed" if reviewed is not None else "source_commit")
+    entry, record = latest_results(root, task_id, tip)
+    label = f"{entry['path']} on {branch}"
+    problems = gate_problems(record, task_id, root=root)
+    if problems:
+        more = f" (and {len(problems) - 1} more; run pk evidence validate)" if len(problems) > 1 else ""
+        raise KitError(f"{task_id}: the latest results record {label} is not a passing record: {problems[0]}{more}")
+    head = record["head"]
+    if entry["head"] != head:
+        raise KitError(f"{task_id}: {store.pointer_path(task_id)} on {branch} names head {entry['head']}, but {label} "
+                       f"names {head}")
+    if subprocess.run(["git", "-C", str(root), "merge-base", "--is-ancestor", head, tip],
+                      capture_output=True).returncode != 0:
+        raise KitError(f"{task_id}: the head {head} of {label} is not an ancestor of {branch} ({tip})")
+
+    def late() -> str | None:
+        found, seen = [], set()
+        for name, rev in (("the record's head", head), ("the branch tip", tip)):
+            problem = latework.source_problem(root, task_id, reviewed, rev)
+            if problem and problem not in seen:
+                seen.add(problem)
+                found.append(f"to {name} {rev[:12]}: {problem}")
+        if not found:
+            return None
+        return (f"{task_id}: the reviewed commit {reviewed[:12]} does not stand for the latest results record "
+                f"{entry['digest'][:12]}: work after it needs QA's review first ({'; '.join(found)})")
+
+    problem, notes = development_problem(root, task_id, entry, record, tip, late, tip)
+    if problem:
+        raise KitError(problem)
+    for note in notes:
+        print(f"note: {note}", file=sys.stderr)
+    bound = dict(data, evidence_sha256=entry["digest"], source_commit=head)
+    if clear_blocked:
+        bound["blocked_by"] = []
+    problems = validate_acceptance(bound)
+    if problems:
+        raise KitError("the bound acceptance does not validate against acceptance.schema.json: "
+                       + "; ".join(problems))
+    return bound
+
+
+def _bind(args) -> int:
+    """`pk evidence bind <ID> <file> [--branch B] [--reviewed SHA] [--clear-blocked]` (0.11.0)."""
+    root = find_root()
+    source = Path(args.acceptance)
+    holder = _inside_repository(root, source)
+    if holder is not None:
+        raise KitError(f"{source} lives inside {holder}, a checkout of this repository: QA's acceptance file is its "
+                       "own, so write it outside the repository (your scratch folder) and run this again")
+    bound = bind(root, args.task_id, read_json(source), args.branch, args.reviewed, args.clear_blocked)
+    write_json(source, bound)
+    print(f"bound {args.task_id} to results record {bound['evidence_sha256'][:12]} at {bound['source_commit'][:12]}: "
+          f"{source} sha256 {sha256_bytes(source.read_bytes())}")
     return 0
 
 
@@ -2336,7 +2457,7 @@ def _init(args) -> int:
 
 
 ACTIONS = {"init": _init, "validate": _validate, "lint": _lint, "history": _history, "accept": _accept,
-           "import": _import, "check-tree": _check_tree}
+           "bind": _bind, "import": _import, "check-tree": _check_tree}
 
 
 def cmd_evidence(args: argparse.Namespace) -> int:
@@ -2365,6 +2486,23 @@ def _configure(parser: argparse.ArgumentParser) -> None:
     accepter.add_argument("--done", action="store_true",
                           help="then set the task done as QA (pk status set <ID> done --role qa); the acceptance file "
                                "must live outside the repository and its worktrees")
+    binder = actions.add_parser(
+        "bind", help="fill an acceptance's evidence_sha256 and source_commit from the task branch's latest passing "
+                     "results record (QA reviewed before the record landed, or the branch merged main since)",
+        description="Bind QA's acceptance file to the latest results record of the task branch: set evidence_sha256 "
+                    "to its digest and source_commit to its head, then write the file and print its sha256. Refused "
+                    "unless that record is one pk evidence accept takes as the latest passing record (read through "
+                    "the store with its integrity check), and unless every commit after the reviewed commit, to the "
+                    "record's head and to the branch tip, is the task's own status or evidence file or a clean merge "
+                    "of main: a fix commit or a merge resolved by hand goes back to QA. It never runs accept and "
+                    "never commits.")
+    binder.add_argument("task_id", metavar="ID")
+    binder.add_argument("acceptance", metavar="acceptance.json",
+                        help="the acceptance QA wrote, outside the repository and its worktrees; rewritten in place")
+    binder.add_argument("--branch", metavar="BRANCH", help="the task branch whose record binds (default: task/<ID>)")
+    binder.add_argument("--reviewed", metavar="SHA",
+                        help="the commit QA reviewed (default: the file's source_commit; required when it is empty)")
+    binder.add_argument("--clear-blocked", action="store_true", help="also empty blocked_by")
     actions.add_parser("import", help="copy 0.1 program/evidence/<ID>/*.json into the append-only layout and build "
                                       "the pointers")
     tree = actions.add_parser("check-tree", help="in a task worktree: refuse a commit since BASE or an uncommitted "
