@@ -6,6 +6,7 @@ import _paths  # noqa: F401  (must come first: puts kit/scripts/ on sys.path)
 import io
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -537,6 +538,52 @@ class Worktrees(TwoHosts):
         (linked / ".worktrees").symlink_to(self.outside)
         self.assertIn(".worktrees is not a plain directory here; no lane worktree removed", self.clean(linked, "x"))
         self.assertEqual(os.listdir(self.outside), ["keep.txt"])
+
+
+    # 0.11.1: a tool a step started in its own session outlives the step; the clean-up and the run's end stop it.
+    def sleeper(self, *args, ignore_term=False):
+        """A process in its own session (as Node's `detached` makes one) whose arguments are `args`; its pid."""
+        code = ("import signal, time\n" + ("signal.signal(signal.SIGTERM, signal.SIG_IGN)\n" if ignore_term else "")
+                + "time.sleep(120)")
+        proc = subprocess.Popen([PY, "-c", code, *map(str, args)], start_new_session=True,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(lambda: proc.poll() is None and (proc.kill(), proc.wait()))
+        return proc
+
+    def gone(self, proc, seconds=5.0):
+        until = time.time() + seconds
+        while proc.poll() is None and time.time() < until:
+            time.sleep(0.1)
+        return proc.poll() is not None
+
+    def test_reap_stops_what_names_the_worktree_spares_the_rest_and_its_own_ancestors(self):
+        wt = self.base / "lane" / ".worktrees" / "run-x"
+        wt.mkdir(parents=True)
+        tied = self.sleeper(wt / "node_modules" / "wrangler.js")
+        stubborn = self.sleeper(wt / "workerd", ignore_term=True)
+        other = self.sleeper(self.base / "elsewhere" / "tool.js")
+        # the reaper runs under a shell that names the worktree itself: an ancestor, never stopped
+        shell = f"cd {shlex.quote(str(wt.parent.parent))} && {shlex.quote(PY)} -c {shlex.quote(remote._REAP)} " \
+                f".worktrees/run-x; echo after {shlex.quote(str(wt))}"
+        done = subprocess.run(["sh", "-c", shell], capture_output=True, text=True, timeout=60,
+                              env={**os.environ, "PK_REAP_WAIT": "1"})
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("remote: stopped 2 process(es) left running in .worktrees/run-x", done.stdout)
+        self.assertIn("after", done.stdout)
+        self.assertTrue(self.gone(tied) and self.gone(stubborn))
+        self.assertIsNone(other.poll())
+
+    def test_the_clean_up_stops_what_still_runs_in_an_earlier_worktree_and_in_its_own(self):
+        top = self.base / "lane"
+        (top / ".worktrees" / "earlier").mkdir(parents=True)
+        (top / ".worktrees" / "mine").mkdir()
+        old = self.sleeper(top / ".worktrees" / "earlier" / "server.js")
+        own = self.sleeper(top / ".worktrees" / "mine" / "server.js")
+        out = self.clean(top, "mine")
+        self.assertIn("remote: stopped 1 process(es) left running in .worktrees/earlier", out)
+        self.assertIn("remote: stopped 1 process(es) left running in .worktrees/mine", out)
+        self.assertTrue(self.gone(old) and self.gone(own))
+        self.assertEqual(os.listdir(top / ".worktrees"), ["mine"])
 
 
 class Status(TwoHosts):

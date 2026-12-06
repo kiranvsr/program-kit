@@ -536,10 +536,82 @@ def _worktree_lines(task_id: str, branch: str) -> list[str]:
     ]
 
 
+# Stray processes of a lane worktree (0.11.1): a tool that a step started in its own session (Node's
+# `detached`, as Playwright starts its web server) is out of the step's process group, so a timeout that ends the step
+# leaves it running, holding its port. `_reap(paths)` stops every process of this user (never this one or its
+# ancestors) whose working directory is inside one of `paths` or whose arguments name a file inside one: SIGTERM, then
+# SIGKILL for any still there after 10 s. Linux reads /proc; elsewhere `ps` arguments only. Standard library only.
+_REAP_DEF = """\
+import os, signal, subprocess, time
+def _reap(paths):
+    roots = [os.path.realpath(p) for p in paths if os.path.isdir(p)]
+    if not roots:
+        return 0
+    me, uid = os.getpid(), os.getuid()
+    def under(text):
+        return any(text == r or text.startswith(r + "/") for r in roots)
+    def mine():
+        chain, pid = set(), me
+        while pid > 1 and pid not in chain:
+            chain.add(pid)
+            try:
+                out = subprocess.run(["ps", "-o", "ppid=", "-p", str(pid)], capture_output=True, text=True).stdout
+                pid = int(out.strip() or 0)
+            except (OSError, ValueError):
+                break
+        return chain
+    def tied():
+        skip, found = mine(), []
+        try:
+            out = subprocess.run(["ps", "-e", "-ww", "-o", "pid=,uid=,args="], capture_output=True, text=True).stdout
+        except OSError:
+            return found
+        for line in out.splitlines():
+            parts = line.split(None, 2)
+            if len(parts) < 2 or not parts[0].isdigit() or not parts[1].isdigit():
+                continue
+            pid, owner, args = int(parts[0]), int(parts[1]), parts[2] if len(parts) > 2 else ""
+            if pid in skip or owner != uid:
+                continue
+            try:
+                cwd = os.readlink(f"/proc/{pid}/cwd")
+            except OSError:
+                cwd = ""
+            if (cwd and under(cwd)) or any(under(word) for word in args.split()):
+                found.append(pid)
+        return found
+    first = tied()
+    for pid in first:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    until = time.time() + float(os.environ.get("PK_REAP_WAIT", "10"))
+    left = first
+    while left and time.time() < until:
+        time.sleep(0.2)
+        left = [pid for pid in tied() if pid in first]
+    for pid in left:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    return len(first)
+"""
+
+# Run as `python3 -c _REAP <dir>...` (each relative to the current directory): report how many it stopped.
+_REAP = _REAP_DEF + """\
+import sys
+n = _reap(sys.argv[1:])
+if n:
+    print(f"remote: stopped {n} process(es) left running in {' '.join(sys.argv[1:])}", flush=True)
+"""
+
+
 # Run with python3 from the lane root, under the lane's lock: remove every direct child of <lane root>/.worktrees but
 # `keep` (argv 1, comma-separated names: a gate train keeps every member's, 0.9.0), never following a symbolic link (a link is unlinked; rmtree unlinks the links inside a tree), after
 # waiting at most `wait` seconds (argv 3) for each entry's copy-back mark in <git common dir>/pk-fetch (argv 2).
-_CLEAN = """\
+_CLEAN = _REAP_DEF + """\
 import os, shutil, sys, time
 keep, common, wait = set(sys.argv[1].split(",")), sys.argv[2], float(sys.argv[3])
 top = os.path.join(os.path.realpath(os.getcwd()), ".worktrees")
@@ -560,6 +632,9 @@ for name in sorted(os.listdir(top)) if os.path.isdir(top) else []:
         time.sleep(0.5)
     if os.path.lexists(mark):
         os.unlink(mark)
+    stopped = 0 if link else _reap([path])  # under the lane's lock nothing of this lane should still run there
+    if stopped:
+        print(f"remote: stopped {stopped} process(es) left running in .worktrees/{name}", flush=True)
     if name in keep and not link:
         continue
     if link or not os.path.isdir(path):
@@ -1247,7 +1322,7 @@ def _step(root: Path, settings: dict, task_id: str, branch: str, kind: str, pk_a
                 *_prepare_task(task_id, branch), *_prune_lines(), *_prepare_lines(f".worktrees/{name}", head, kit),
                 *_setup_lines(settings, f".worktrees/{name}"), f"export {keptlogs.STAMP_ENV}={_q(stamp)}",
                 *([f"export {stepmarks.WHERE_ENV}={_q(settings['host_var'] + ':' + lane)}"] if resume else []),
-                *(_ending(command, collect) if detached else ["exec " + shlex.join(command)])]
+                *(_ending(command, collect, f".worktrees/{name}") if detached else ["exec " + shlex.join(command)])]
         return _lane_script(settings, lane, owner, main_sha, body, head[:12])
 
     if dry_run:
@@ -1330,12 +1405,16 @@ def _run_dir_lines(settings: dict, run_id: str) -> list[str]:
             f"d=\"$base\"/{RUNS}/{_q(run_id)}"]
 
 
-def _ending(command: list[str], collect: list[tuple[str, str, str, bool]]) -> list[str]:
-    """The end of a detached lane step's body, in place of `exec <command>`: run it, then (still under the lane's
-    lock, before another step may remove the worktree) put what the copy-back reads into the run's folder: for each
-    (key, directory from the lane root, listing, listing only) the listing as `<key>.list` and, unless listing only,
-    a tar of the files it names as `<key>.tar`; then exit with the command's status."""
+def _ending(command: list[str], collect: list[tuple[str, str, str, bool]], where: str | None = None) -> list[str]:
+    """The end of a detached lane step's body, in place of `exec <command>`: run it, stop what it left running in its
+    worktree `where` (from the lane root; 0.11.1), then (still under the lane's lock, before another step may remove
+    the worktree) put what the copy-back reads into the run's folder: for each (key, directory from the lane root,
+    listing, listing only) the listing as `<key>.list` and, unless listing only, a tar of the files it names as
+    `<key>.tar`; then exit with the command's status."""
     lines = [f"{shlex.join(command)} && pk_rc=0 || pk_rc=$?"]
+    if where is not None:
+        lines.append(f"(cd \"$lane_root\" && python3 -c {_q(_REAP)} {_q(where)}) || "
+                     "echo 'remote: the stray-process sweep failed' >&2")
     for key, where, listing, only in collect:
         out = f"\"$PK_RUN_DIR\"/{_q(key)}"
         tar = "" if only else (f" && COPYFILE_DISABLE=1 tar -cf {out}.tar.part --null -T {out}.list && "
@@ -2188,7 +2267,7 @@ def cmd_run(args) -> int:
         *_prepare_lines(f".worktrees/{name}", head, kit),
         *_setup_lines(settings, "."),
         f"cd ./{_q(sub)}" if sub else ":",
-        *(_ending(full, collect) if detached else ["exec " + shlex.join(full)]),
+        *(_ending(full, collect, f".worktrees/{name}") if detached else ["exec " + shlex.join(full)]),
     ]
     script = _lane_script(settings, lane, f"run-{owner}", main_sha, body, head[:12])
     if args.dry_run:

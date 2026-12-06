@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.11.1
+
+A fix release for remote lanes. A tool that a lane step starts in its own session, as Playwright does with its web server, was not stopped when the step ended or timed out: the step's process group ended, but the tool kept running, holding its port. The next run from a worktree of the same name then found that port taken, and Playwright waited on it with no output until the run's time limit. Now a lane stops what a step left running in its worktree in two places. A detached run sweeps its own worktree as soon as its command ends, and the clean-up before every step sweeps each earlier worktree and the step's own before it removes or reuses them. Each sweep stops only processes of the lane's own user that work inside that worktree or name a file inside it. It never stops itself or the processes that started it. It sends a normal stop first, then a forced stop after 10 seconds. A line says how many processes it stopped and where.
+
+### Turning it on
+
+| What | How |
+| --- | --- |
+| The stray-process sweep | Nothing to turn on: it runs on every lane after the upgrade. `keep_worktrees` turns the clean-up's sweep off with the clean-up. |
+
+### Upgrading from 0.11.0
+
+`sh install.sh /path/to/your-repo --upgrade`. Nothing in `program/` has to change. Processes already left on a lane are stopped by the next step that runs there.
+
 ## 0.11.0
 
 A new command, `pk evidence bind`, for an acceptance QA writes before the hand-back gate has finished, or before the task branch merges main. QA and the gate often run side by side, so QA can finish its review while the gate's results record does not exist yet; and a branch that merges main after the review moves to a new commit. In both cases the acceptance's `evidence_sha256` and `source_commit` must later be filled from the latest results record, and until now there was no command for it, so each review needed a one-off script and a manual check. `pk evidence bind <ID> <file> --reviewed <sha>` does it: it reads the task branch's latest results record with the usual integrity check, refuses it unless it is a passing record that `pk evidence accept` would take, and refuses unless everything after the commit QA reviewed is the task's own evidence and status files or a clean merge of main. A fix commit, or a merge whose conflict was resolved by hand, goes back to QA first. It then fills the two fields (and, with `--clear-blocked`, empties `blocked_by`), checks the file against the acceptance shape and saves it. It never runs `pk evidence accept` and never commits. `--reviewed` can be left out when the file already names the reviewed commit in `source_commit`; `--branch` names a branch other than `task/<ID>`. The QA brief and the execute playbook now say to use it instead of a script.

@@ -4,6 +4,7 @@ going, `pk remote attach` follows it again and copies back what a normal finish 
 still going is refused. The fake ssh of test_remote stands in for the hosts; a wrapper around it drops polls."""
 import _paths  # noqa: F401  (must come first: puts kit/scripts/ on sys.path)
 import json
+import os
 import time
 import unittest
 
@@ -108,6 +109,27 @@ exec {self.bin / "ssh"} "$@"
         none = self.pk("attach", TASK)
         self.assertEqual(none.returncode, 1)
         self.assertIn(f"no detached run of {TASK} is followed from this checkout", none.stderr)
+
+    def test_a_detached_run_stops_what_its_command_left_running_in_its_worktree(self):
+        self.detach()
+        pidfile = self.base / "left.pid"
+        code = ("import os, subprocess, sys\n"
+                "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)', "
+                "os.path.join(os.getcwd(), 'server.js')], start_new_session=True)\n"
+                f"open({str(pidfile)!r}, 'w').write(str(p.pid))\n")
+        result = self.pk("run", "--host", "PK_A", "o", "--", PY, "-c", code, cwd=self.wt)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertRegex(result.stdout, r"remote: stopped 1 process\(es\) left running in \.worktrees/run-")
+        pid = int(pidfile.read_text())
+        until = time.time() + 5
+        alive = True
+        while alive and time.time() < until:
+            try:
+                os.kill(pid, 0)
+                time.sleep(0.1)
+            except OSError:
+                alive = False
+        self.assertFalse(alive)
 
     def test_without_detach_a_dropped_session_is_infra_as_before(self):
         result = self.pk("run", "--host", "PK_A", "o", "--", PY, "-c", "print('ran')", cwd=self.wt)
