@@ -25,7 +25,7 @@ A user starts by writing a short brief. The kit then explores the requirements w
 
 ```
 program-kit/
-  README.md                 what it is, five-minute start, the two adoption paths
+  README.md                 what it is, the quick start, the two adoption paths
   LICENSE                   MIT
   install.sh                copies kit/ into a target repo; --upgrade; --preset go|node|python
   kit/
@@ -124,6 +124,8 @@ program-kit/
   docs/
     DESIGN.md               this document
     FAQ.md
+    FEATURES.md             every feature in full, the loop, tiers, evidence and rules
+    UPGRADING.md            moving between versions
 ```
 
 A project that installs the kit gets `kit/` (owned by the kit, replaced on upgrade) and `program/` (owned by the project). `pk init` creates `program/` with the starting files below; everything else appears as the stages and tasks produce it:
