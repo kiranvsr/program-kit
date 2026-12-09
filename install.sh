@@ -4,7 +4,7 @@
 #   install.sh <target-repo> [--preset go|node|python] [--upgrade]
 #
 # Fresh install copies kit/ (without kit/tests, which belong to the kit's own repository), makes sure the
-# project's .gitignore lists __pycache__/, *.pyc and .worktrees/, and, when program/ is absent, runs `pk init`.
+# project's .gitignore lists __pycache__/, *.pyc, .worktrees/ and program/.cost-queue.jsonl, and, when program/ is absent, runs `pk init`.
 # --upgrade replaces kit/ wholesale after checking it has no local changes, and makes sure of the same three
 # .gitignore lines in the same way; program/ is never read, written or listed. Either way the source kit is
 # first checked against its own manifest.
@@ -190,14 +190,14 @@ else
     old_made=0
 fi
 
-# Bytecode and task worktrees must never reach a commit: the first gate refuses a dirty tree. Append only the
+# Bytecode, task worktrees and the cost queue (0.12.0) must never reach a commit: the first gate refuses a dirty tree. Append only the
 # lines the project's .gitignore lacks (a CRLF line ending is ignored when comparing); existing bytes stay as they
 # are. An upgrade does the same: a project installed before these lines were written gets them now.
 ignore_file="$target/.gitignore"
 if [ -e "$ignore_file" ] && [ ! -f "$ignore_file" ]; then
     fail "$ignore_file is not a regular file"
 fi
-for line in '__pycache__/' '*.pyc' '.worktrees/'; do
+for line in '__pycache__/' '*.pyc' '.worktrees/' 'program/.cost-queue.jsonl'; do
     if [ -f "$ignore_file" ] && tr -d '\r' < "$ignore_file" | grep -qxF -- "$line"; then
         continue
     fi

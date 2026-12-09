@@ -383,7 +383,7 @@ class InstallUnderDashTests(InstallCase):
 class ProjectPreparationTests(InstallCase):
     """Finding 8: a first commit made by following the README leaves a clean tree and tracks no bytecode."""
 
-    LINES = ["__pycache__/", "*.pyc", ".worktrees/"]
+    LINES = ["__pycache__/", "*.pyc", ".worktrees/", "program/.cost-queue.jsonl"]  # 0.12.0: the cost queue
 
     def test_install_creates_gitignore_with_the_three_lines(self):
         target = self.repo()
@@ -397,11 +397,11 @@ class ProjectPreparationTests(InstallCase):
         self.assert_ok(self.install(target))
         data = (target / ".gitignore").read_bytes()
         self.assertTrue(data.startswith(original))
-        self.assertEqual(data[len(original):], b"\n__pycache__/\n.worktrees/\n")
+        self.assertEqual(data[len(original):], b"\n__pycache__/\n.worktrees/\nprogram/.cost-queue.jsonl\n")
 
     def test_install_leaves_a_complete_gitignore_byte_identical_even_when_program_exists(self):
         target = self.repo()
-        text = b"dist/\n.worktrees/\n*.pyc\n__pycache__/\n"
+        text = b"dist/\n.worktrees/\n*.pyc\n__pycache__/\nprogram/.cost-queue.jsonl\n"
         (target / ".gitignore").write_bytes(text)
         (target / "program").mkdir()
         self.assert_ok(self.install(target))
@@ -431,18 +431,18 @@ class ProjectPreparationTests(InstallCase):
         original = b"# mine\r\nnode_modules/\r\n*.pyc\r\n.env"  # CRLF and no final newline
         data = (self.upgraded(original) / ".gitignore").read_bytes()
         self.assertTrue(data.startswith(original))
-        self.assertEqual(data[len(original):], b"\n__pycache__/\n.worktrees/\n")  # exactly as a fresh install
+        self.assertEqual(data[len(original):], b"\n__pycache__/\n.worktrees/\nprogram/.cost-queue.jsonl\n")  # exactly as a fresh install
 
     def test_upgrade_creates_gitignore_with_the_three_lines_when_it_is_absent(self):
         self.assertEqual((self.upgraded(None) / ".gitignore").read_text().splitlines(), self.LINES)
 
     def test_upgrade_leaves_a_complete_gitignore_byte_identical(self):
-        text = b"dist/\n.worktrees/\n*.pyc\n__pycache__/\n"
+        text = b"dist/\n.worktrees/\n*.pyc\n__pycache__/\nprogram/.cost-queue.jsonl\n"
         self.assertEqual((self.upgraded(text) / ".gitignore").read_bytes(), text)
 
     def test_upgrade_of_a_project_from_before_the_ignore_lines_gets_a_clean_first_gate(self):
         target = self.upgraded(b"dist/\n")  # an install made before the installer wrote the lines
-        self.assertEqual((target / ".gitignore").read_bytes(), b"dist/\n__pycache__/\n*.pyc\n.worktrees/\n")
+        self.assertEqual((target / ".gitignore").read_bytes(), b"dist/\n__pycache__/\n*.pyc\n.worktrees/\nprogram/.cost-queue.jsonl\n")
         (target / ".worktrees" / "t1").mkdir(parents=True)
         (target / ".worktrees" / "t1" / "x").write_text("x")
         (target / "kit" / "scripts" / "__pycache__").mkdir()

@@ -247,6 +247,15 @@ def render(root: Path) -> tuple[str, dict]:
         [f"<code>{_e(task)}</code>", f"{row['tokens']:,}", _e(row["runs"])] for task, row in per_task.items()],
         "No runs in program/costs.jsonl yet.") + _table(["Model", "Tokens"], [
             [_e(model), f"{count:,}"] for model, count in sorted(per_model.items(), key=lambda kv: -kv[1])], "")
+    schema_2 = cost_module.summary(root, records)  # 0.12.0: None until a schema 2 line carries a tier, class, ...
+    if schema_2:
+        costs_html += _table(["Tier / class", "Tasks", "Merged", "Tokens per merged task", "Cost per merged task",
+                              "Rework", "Seconds"], [
+            [_e(f"{g['tier']} / {g['class']}"), _e(g["tasks"]), _e(g["merged_tasks"]),
+             "-" if g["tokens_per_merged_task"] is None else f"{g['tokens_per_merged_task']:,}",
+             "-" if g["cost_per_merged_task"] is None or not g["priced_rows"] else f"${g['cost_per_merged_task']:,.2f}",
+             f"{round(g['rework_share'] * 100)}%", f"{g['seconds']:,}"] for g in schema_2["groups"]], "")
+        costs_html += "".join(f'<p class="meta">{_e(line)}</p>' for line in cost_module.summary_lines(schema_2)[-3:])
     flagged = "".join(f"<li>{_e(line)}</li>" for line in cost_module.flagged_lines(root))
     followups_html = "".join(f"<li><code>{_e(item['id'])}</code> <b>{_e(item['area'])}</b>: {_e(item['item'])}"
                              + (f" <span class=meta>[{_e(', '.join(item['tags']))}]</span>" if item["tags"] else "")

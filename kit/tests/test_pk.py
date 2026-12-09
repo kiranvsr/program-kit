@@ -304,11 +304,12 @@ class PkTests(unittest.TestCase):
         (self.tmp / ".gitignore").write_bytes(b"dist/\n*.pyc")
         rc, out, err = self.run_pk("init")
         self.assertEqual((rc, err), (0, ""))
-        self.assertEqual((self.tmp / ".gitignore").read_bytes(), b"dist/\n*.pyc\n__pycache__/\n.worktrees/\n")
+        self.assertEqual((self.tmp / ".gitignore").read_bytes(), b"dist/\n*.pyc\n__pycache__/\n.worktrees/\nprogram/.cost-queue.jsonl\n")
 
-    def test_init_creates_gitignore_with_the_three_lines(self):
+    def test_init_creates_gitignore_with_the_kit_lines(self):
         self.run_pk("init")
-        self.assertEqual((self.tmp / ".gitignore").read_text(), "__pycache__/\n*.pyc\n.worktrees/\n")
+        self.assertEqual((self.tmp / ".gitignore").read_text(),
+                         "__pycache__/\n*.pyc\n.worktrees/\nprogram/.cost-queue.jsonl\n")
 
     def test_running_pk_never_writes_bytecode(self):
         scripts = self.tmp / "scripts"

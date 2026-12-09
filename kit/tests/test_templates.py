@@ -167,7 +167,14 @@ class YamlTemplateTests(unittest.TestCase):
              "secret_scan": [["tools/secret-scan", "."]]},
             {"processes": {"max_age_hours": 24, "paths": ["/tmp/agent-scratch/this-project"],  # 0.6.2: pk sweep
                            "kill_grace_seconds": 5, "drift": "note"}},  # and D9 (KF-60)
-            {"gate_runs": {"timeout_patterns": ["panic: test timed out after"]}}])  # 0.8.0: outcome classes (KF-79)
+            {"gate_runs": {"timeout_patterns": ["panic: test timed out after"]}},  # 0.8.0: outcome classes (KF-79)
+            {"cost": {"check_since": "2026-11-01", "executor": "agent-cli",  # 0.12.0: the structured cost log
+                      "models": [{"id": "vendor-large-5", "class": "A", "aliases": ["large"]},
+                                 {"id": "vendor-medium-5", "class": "B", "aliases": ["medium"]},
+                                 {"id": "vendor-small-5", "class": "C"}],
+                      "prices": {"as_of": "2026-12-01", "models": {
+                          "vendor-large-5": {"input": 15, "cache_read": 1.5, "cache_write": 18.75, "output": 75},
+                          "vendor-medium-5": {"input": 3, "cache_read": 0.3, "cache_write": 3.75, "output": 15}}}}}])
         import gate  # the examples are ones the checks loader accepts
         for block in checks[1:]:
             gate._parse_checks(miniyaml.loads(block), ())

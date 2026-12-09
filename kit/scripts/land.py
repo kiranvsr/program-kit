@@ -501,7 +501,22 @@ def round_close(root: Path, name: str, recheck: bool = False, commit: bool = Tru
 
 def merge(root: Path, task_id: str, inspected: str | None = None, round_name: str | None = None,
           commit: bool = True, trailers=()) -> list[str]:
-    """Land one task: check, merge, record, claims, hand-off, commit. Returns the lines to print (under ten)."""
+    """Land one task: check, merge, record, claims, hand-off, commit. Returns the lines to print (under ten).
+
+    From 0.12.0 the merge holds the lock `pk-merge` (`cost.MERGE_LOCK`) throughout, so `pk cost flush` can refuse
+    while a merge runs: cost lines logged meanwhile go to the queue (`pk cost add --queue`), which the merge leaves alone."""
+    import threading
+
+    import cost as cost_module
+    import lock as lock_module
+
+    with lock_module.held(f"pk merge {task_id}", name=cost_module.MERGE_LOCK, cwd=root,
+                          signals=threading.current_thread() is threading.main_thread()):
+        return _merge(root, task_id, inspected, round_name, commit, trailers)
+
+
+def _merge(root: Path, task_id: str, inspected: str | None, round_name: str | None, commit: bool,
+           trailers) -> list[str]:
     root = Path(root).resolve()
     branch = f"task/{task_id}"
     sha = gate._branch_head(root, branch)

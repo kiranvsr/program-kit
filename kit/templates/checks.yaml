@@ -217,3 +217,37 @@ tiers:
 #     #                            # trial (a resumed build does not run again); then use --no-resume
 #     timeout_patterns:
 #       - 'panic: test timed out after'
+# Optional, read by `pk cost` only: the cost log. check_since (0.8.0) turns on `pk cost check` for tasks closed on or
+# after the date. From 0.12.0: models maps every name a dispatch may give to one canonical id and its class (A to D,
+# rule C4), and `pk cost add` refuses a name that is not there unless --allow-unknown-model; prices are dated prices
+# in US dollars per million tokens per canonical id, from which each line's cost_usd is computed (a model without a
+# price gets no cost); executor is the default word for what ran an agent (absent: harness). Absent, any model name
+# is logged as given and no cost is computed. For example:
+#
+#   cost:
+#     check_since: "2026-11-01"
+#     executor: agent-cli
+#     models:
+#       - id: vendor-large-5
+#         class: A
+#         aliases:
+#           - large
+#       - id: vendor-medium-5
+#         class: B
+#         aliases:
+#           - medium
+#       - id: vendor-small-5
+#         class: C
+#     prices:
+#       as_of: "2026-12-01"
+#       models:
+#         vendor-large-5:
+#           input: 15
+#           cache_read: 1.5
+#           cache_write: 18.75
+#           output: 75
+#         vendor-medium-5:
+#           input: 3
+#           cache_read: 0.3
+#           cache_write: 3.75
+#           output: 15

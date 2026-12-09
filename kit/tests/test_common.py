@@ -319,23 +319,23 @@ class GitignoreTests(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.root = Path(self._tmp.name).resolve()
 
-    def test_lines_are_the_three_the_kit_needs(self):
-        self.assertEqual(common.GITIGNORE_LINES, ("__pycache__/", "*.pyc", ".worktrees/"))
+    def test_lines_are_the_four_the_kit_needs(self):  # 0.12.0 added the cost queue
+        self.assertEqual(common.GITIGNORE_LINES, ("__pycache__/", "*.pyc", ".worktrees/", "program/.cost-queue.jsonl"))
 
     def test_creates_the_file_when_absent(self):
         self.assertEqual(common.ensure_gitignore(self.root), list(common.GITIGNORE_LINES))
-        self.assertEqual((self.root / ".gitignore").read_text(), "__pycache__/\n*.pyc\n.worktrees/\n")
+        self.assertEqual((self.root / ".gitignore").read_text(), "__pycache__/\n*.pyc\n.worktrees/\nprogram/.cost-queue.jsonl\n")
 
     def test_appends_only_the_missing_lines_and_keeps_existing_bytes(self):
         original = b"# mine\r\nnode_modules/\r\n*.pyc\r\n.env"  # CRLF, no final newline
         (self.root / ".gitignore").write_bytes(original)
-        self.assertEqual(common.ensure_gitignore(self.root), ["__pycache__/", ".worktrees/"])
+        self.assertEqual(common.ensure_gitignore(self.root), ["__pycache__/", ".worktrees/", "program/.cost-queue.jsonl"])
         data = (self.root / ".gitignore").read_bytes()
         self.assertTrue(data.startswith(original))
-        self.assertEqual(data[len(original):], b"\n__pycache__/\n.worktrees/\n")
+        self.assertEqual(data[len(original):], b"\n__pycache__/\n.worktrees/\nprogram/.cost-queue.jsonl\n")
 
     def test_a_complete_file_is_left_alone(self):
-        text = "x\n.worktrees/\n__pycache__/\n*.pyc\n"
+        text = "x\n.worktrees/\n__pycache__/\n*.pyc\nprogram/.cost-queue.jsonl\n"
         (self.root / ".gitignore").write_text(text)
         before = (self.root / ".gitignore").stat().st_mtime_ns
         self.assertEqual(common.ensure_gitignore(self.root), [])

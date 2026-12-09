@@ -196,7 +196,7 @@ def git(root: Path, *args: str) -> str:
 
 
 PRIMARY_BRANCH = "main"
-GITIGNORE_LINES = ("__pycache__/", "*.pyc", ".worktrees/")
+GITIGNORE_LINES = ("__pycache__/", "*.pyc", ".worktrees/", "program/.cost-queue.jsonl")
 
 
 def ensure_gitignore(root: Path) -> list[str]:
