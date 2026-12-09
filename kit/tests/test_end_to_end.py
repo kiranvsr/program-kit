@@ -357,8 +357,12 @@ class EndToEndTests(unittest.TestCase):
         # The run is recorded in the cost log with the model it ran on; it is far from the fresh-agent threshold.
         project.pk("cost", "add", "--task", TASK, "--role", "implementer", "--model", "example-model",
                    "--tokens", "180000", "--tools", "90", "--seconds", "1500")
-        self.assertEqual(project.pk("cost", "report").stdout.splitlines(),
-                         [f"{TASK}\t180000 tokens\t90 tool calls\t1500 s\t1 run(s)"])
+        report = project.pk("cost", "report").stdout.splitlines()
+        self.assertEqual(report[0], f"{TASK}\t180000 tokens\t90 tool calls\t1500 s\t1 run(s)")
+        # 0.12.0: the line carries the task's tier, so the schema 2 figures follow the lines printed before
+        self.assertTrue(report[1].startswith("schema 2: 1 line(s)"), report)
+        self.assertEqual(report[2], "full/-\t1 task(s)\t0 merged\t- tokens per merged task\t- per merged task\t"
+                                    "0% rework\t1500 s")
         # Both tasks are full-tier, so an integration round is refused: a full-tier task merges on its own.
         refused = project.pk("integrate", "start", "both", TASK, OTHER, expect=1)
         self.assertIn(f"{TASK} is full-tier", refused.stderr)

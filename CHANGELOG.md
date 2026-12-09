@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.12.0
+
+A structured cost log. Until now each line of the cost log held a model name as typed, one token total and little else, so the log could not say what a task cost in money, how much went to rework, or whether an agent kept to its budget, and a resumed agent's tokens had to be worked out by hand. From this release `pk cost add` writes richer lines (schema 2), reads the numbers itself, and the report and dashboard use them. Every line written by earlier versions still reads and reports as before.
+
+- **More on each line.** The task's tier, read from its status record. The model's canonical name and class, through a table of names and aliases in the programme's checks file; a name that is not in the table is refused unless you pass `--allow-unknown-model`, and the name you gave is kept when it differs. What ran the agent (`--executor`). The token total, as before, and its four parts (input, cache read, cache write, output) when known. The cost in US dollars from a dated price table, with the table's name; when only the total is known it is priced at the input price and marked so, and a model without a price gets no cost. The phase (`--phase`: spec, build, fix_round, recheck, qa and so on), the round (counted by the kit), the result (`--result`: accept, reject, handback, stop, partial) and why the agent stopped (`--stop`: done, budget, usage_limit, permission, error). The budget (`--budget`, or the `Budget: <N>k tokens` line of the brief named with `--brief`), whether the run went over it, and which brief it was, with its checksum.
+- **Exact numbers from the transcript.** `pk cost add --from-transcript <file>` reads the agent's transcript and counts the tokens, their parts, the tool calls and the seconds itself. One response is written on several lines of a transcript, and it is counted once. The total equals the number the tool that runs the agent reports, which is the size of the agent's last response with its context; the parts add up every response once, which is what is billed. Nothing of the transcript's text is printed or kept.
+- **Resumes worked out by the kit.** A transcript, or `--cumulative N`, gives an agent's total so far. The kit subtracts what is already logged for the same task and agent label and writes only the difference, as a resume. A total below what is logged is refused.
+- **A queue while a merge runs.** `pk cost add --queue` puts the line in a queue file that git ignores, leaving the log alone. `pk cost flush` moves the queued lines into the log in order, and refuses while a merge is running: `pk merge` now holds a lock of its own for that. The rule for the controller: queue while a merge runs, flush after it.
+- **A budget meter.** `pk cost watch <transcript> --budget N` follows a running agent and prints one line when it passes 80% and 100% of its budget, and its final total when the transcript stops growing or the process named with `--until-exit` ends. It checks at most once a second and stops on its own.
+- **A richer report.** `pk cost report` prints what it printed before and then, per tier and model class: tasks, merged tasks, tokens and cost per merged task, the share of tokens spent on rework (fix rounds, re-checks and spec folds) and seconds; then how often a run went over budget, how many runs stopped at a usage limit, and how often QA accepted a task the first time. `--json` gives everything for scripts. The dashboard shows the same table.
+- **A one-time migration.** `pk cost migrate` shows what it would change; `pk cost migrate --write` brings every older line to the new shape: canonical model and class, the name given, the tier, and a mark that it was migrated. A resume line gets a mark that its count may not be a difference, since that cannot be proven now. Nothing is dropped, the order is kept, the old log is kept beside the new one as a backup, and running it again changes nothing.
+- The controller brief and the execute playbook say how to log runs with these flags, and that each brief should carry a `Budget:` line. The installer and `pk init` add the queue file to the project's git ignore lines.
+
+### Settings
+
+| Setting | What it does |
+| --- | --- |
+| `cost.models` | A list of models, each with an `id`, a `class` (A, B, C or D) and optional `aliases`. With it, every line names the canonical model and its class, and an unknown name is refused unless `--allow-unknown-model`. Without it, any model name is logged as given. |
+| `cost.prices` | `as_of` (the date of the prices), an optional `id`, and `models`: for each canonical model, its `input`, `cache_read`, `cache_write` and `output` price in US dollars per million tokens. Without it, no cost is computed. |
+| `cost.executor` | The word logged as what ran an agent when `--executor` is not given. Without it, `harness`. |
+
+### Upgrading from 0.11.1
+
+`sh install.sh /path/to/your-repo --upgrade`, then add `cost.models` (and `cost.prices` if you want costs) to your checks file. Run `pk cost migrate` to see the counts, then `pk cost migrate --write` once, when no merge is running, and commit the migrated log.
+
 ## 0.11.1
 
 A fix release for remote lanes. A tool that a lane step starts in its own session, as Playwright does with its web server, was not stopped when the step ended or timed out: the step's process group ended, but the tool kept running, holding its port. The next run from a worktree of the same name then found that port taken, and Playwright waited on it with no output until the run's time limit. Now a lane stops what a step left running in its worktree in two places. A detached run sweeps its own worktree as soon as its command ends, and the clean-up before every step sweeps each earlier worktree and the step's own before it removes or reuses them. Each sweep stops only processes of the lane's own user that work inside that worktree or name a file inside it. It never stops itself or the processes that started it. It sends a normal stop first, then a forced stop after 10 seconds. A line says how many processes it stopped and where.
