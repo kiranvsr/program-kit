@@ -1301,8 +1301,10 @@ _RESUME: dict | None = None  # 0.8.0, KF-80: {task, tree, common, wt} while a ha
 
 def _marked_step(step: str, commands: list[tuple[list[str], int]], cwd: Path, *, task_id: str, tree: dict,
                  sink: list | None = None, timeout: int = STEP_TIMEOUT, where: str = "local",
-                 workers: int = 1, after: list[tuple[int, ...]] | None = None) -> tuple[bool, list[str]]:
-    """`_step_lines`, except that a step with a mark (`stepmarks`) is not run again (0.8.0, KF-80).
+                 workers: int = 1, after: list[tuple[int, ...]] | None = None,
+                 read: bool = True) -> tuple[bool, list[str]]:
+    """`_step_lines`, except that a step with a mark (`stepmarks`) is not run again (0.8.0, KF-80); with `read`
+    false (0.14.0) the step runs whatever marks say, and a pass still leaves its mark.
 
     Used only with `gate_runs.resume_passed_steps`, for a step in `stepmarks.RESUMABLE`, when `cwd` and the task
     worktree are both clean: a mark under the key of the step, its commands and `tree` gives the line `step <s>:
@@ -1319,7 +1321,7 @@ def _marked_step(step: str, commands: list[tuple[list[str], int]], cwd: Path, *,
 
     before = clean()
     label = stepmarks.key(step, commands, tree)
-    if before and stepmarks.head(state["wt"]) == tree["head"]:  # a branch that moved is not the tree of the mark
+    if read and before and stepmarks.head(state["wt"]) == tree["head"]:  # a moved branch is not the mark's tree
         mark = stepmarks.load(state["common"], task_id, label)
         if mark is not None and mark["step"] == step:
             if step == "test" and sink is not None:
@@ -1440,7 +1442,7 @@ def _build_tree(tree: dict, trial: Path) -> dict | None:
 
 
 def _gate_step(step: str, checks: dict, cwd: Path, sink: list | None,
-               tree: str = "tree") -> tuple[bool, list[str]]:
+               tree: str = "tree", read: bool = True) -> tuple[bool, list[str]]:
     """One of build, compile_check, test, scan, extra_gate as (passed, lines): through `_marked_step` while a gate
     resumes (KF-80), with the identity `_RESUME[tree]` (build and compile_check use `build_tree`)."""
     commands, timeout = _step_commands(checks, step), step_limit(checks, step)
@@ -1455,7 +1457,8 @@ def _gate_step(step: str, checks: dict, cwd: Path, sink: list | None,
         passed, lines = _step_lines(step, commands, cwd, sink=sink, timeout=timeout, workers=workers, after=after)
     else:
         passed, lines = _marked_step(step, commands, cwd, task_id=_RESUME["task"], tree=_RESUME[tree], sink=sink,
-                                     timeout=timeout, where=stepmarks.where(), workers=workers, after=after)
+                                     timeout=timeout, where=stepmarks.where(), workers=workers, after=after,
+                                     read=read)
     return passed, [*said, *lines]
 
 
@@ -2332,15 +2335,21 @@ def _run_steps_resuming(checks: dict, task_id: str, wt: Path, trial: Path, autho
         warning = plant_estimate(wt, task_id, limit=limit)
         if warning:
             _out(warning)
-    if not fail_fast_step(checks, task_id, wt, authoritative, meta["fast"]):  # 0.14.0: before the build and tests
+    after = fail_fast_after(checks)  # 0.14.0: the quick checks; the producer check never needs the build
+    if after is not None and not fail_fast_step(checks, task_id, wt, authoritative, meta["fast"],
+                                                "all" if after == "start" else "producer"):
         return 1
-    for step in ("build", "compile_check"):
+    rebuild = after == "build" and _RESUME is not None and not _fail_fast_marked(checks, task_id, authoritative)
+    for step in ("build", "compile_check"):  # rebuild: a resumed build writes nothing into this fresh trial merge
         if _RESUME is not None:
-            ok = _print_result(_gate_step(step, checks, trial, None, "build_tree"))
+            ok = _print_result(_gate_step(step, checks, trial, None, "build_tree", read=not rebuild))
         else:
             ok = _run_commands(step, _commands(checks[step]), trial, timeout=step_limit(checks, step))
         if not ok:
             return 1
+    if after == "build" and not fail_fast_step(checks, task_id, trial, authoritative, meta["fast"], "checks",
+                                               "build_tree"):  # in the trial merge the build just built
+        return 1
     results = Path(tempfile.mkdtemp(prefix="pk-gate-test-"))  # outside the worktree, removed below
     early = None
     try:
@@ -2631,7 +2640,8 @@ def _early_evidence(wt: Path, task_id: str) -> bool:
     return True
 
 
-FAIL_FAST = "fail_fast"  # the step of gate_runs.fail_fast (0.14.0): a task's quick checks, before the build
+FAIL_FAST = "fail_fast"  # the step of gate_runs.fail_fast (0.14.0): a task's quick checks, before the test step
+FAIL_FAST_PARTS = ("all", "producer", "checks")  # everything; the producer check alone; the PLAN lines and commands
 
 
 def whole_suite(checks: dict, argv: list[str]) -> bool:
@@ -2646,18 +2656,28 @@ def whole_suite(checks: dict, argv: list[str]) -> bool:
     return bool(run) and part_of(run, argv) is not None
 
 
-def fail_fast_commands(checks: dict, task_id: str,
-                       authoritative: bytes) -> tuple[list[tuple[list[str], int]], list[str]]:
-    """(the quick checks `gate_runs.fail_fast` runs before the build, in order; the lines saying what) (0.14.0).
+def fail_fast_after(checks: dict) -> str | None:
+    """Where `gate_runs.fail_fast` runs its PLAN lines and commands: `build` (after build and compile_check, in the
+    trial merge they built), `start` (before the build, in the task worktree), or None when it is off (0.14.0)."""
+    config = (checks.get("gate_runs") or {}).get("fail_fast")
+    return None if config is None else config["after"]
+
+
+def fail_fast_commands(checks: dict, task_id: str, authoritative: bytes,
+                       part: str = "all") -> tuple[list[tuple[list[str], int]], list[str]]:
+    """(the quick checks `gate_runs.fail_fast` runs before the test step, in order; the lines saying what) (0.14.0).
 
     The PLAN's `## Exact Commands` lines that are not whole-suite commands (`whole_suite`), with their expected exits;
-    then `fail_fast.commands`; then the task's producer with `fail_fast.producer`'s arguments. KitError when the PLAN
-    does not parse or lists no command: what the plan step would refuse after the test step."""
+    then `fail_fast.commands`; then the task's producer with `fail_fast.producer`'s arguments. `part` `checks` gives
+    the first two, `producer` the last, `all` all three. KitError when the PLAN does not parse or lists no command:
+    what the plan step would refuse after the test step."""
     config = (checks.get("gate_runs") or {}).get("fail_fast")
     if config is None:
         return [], []
+    if part not in FAIL_FAST_PARTS:
+        raise ValueError(f"not a fail_fast part: {part!r}")
     commands, said = [], []
-    if config["plan"]:
+    if config["plan"] and part != "producer":
         plan = parse_plan(drop_bom(authoritative.decode("utf-8", "replace")))
         if not plan:
             raise KitError(f'no commands under "{PLAN_SECTION}"')
@@ -2666,45 +2686,61 @@ def fail_fast_commands(checks: dict, task_id: str,
         left = len(plan) - len(quick)
         said.append(f"fail fast: {len(quick)} PLAN line(s) early" + (
             f"; {left} whole-suite line(s) left to the test and plan steps" if left else ""))
-    commands += [(list(argv), 0) for argv in config["commands"]]
-    if config["commands"]:
+    if config["commands"] and part != "producer":
+        commands += [(list(argv), 0) for argv in config["commands"]]
         said.append(f"fail fast: {len(config['commands'])} command(s) of gate_runs.fail_fast.commands")
-    if config["producer"] is not None:
+    if config["producer"] is not None and part != "checks":
         commands.append((["python3", f"program/evidence/{task_id}/produce.py", *config["producer"]], 0))
         said.append(f"fail fast: the producer with {' '.join(config['producer'])}")
     return commands, said
 
 
-def fail_fast_step(checks: dict, task_id: str, wt: Path, authoritative: bytes, fast: bool = False) -> bool:
-    """`gate_runs.fail_fast` (0.14.0): run the task's quick checks (`fail_fast_commands`) in its worktree before the
-    build and the test step, under the plan step's per-command limit, and stop at the first failure, which is
-    recorded and reported as any step's is (step `fail_fast`). Off (absent), it prints and runs nothing. With step
-    resume on, a pass on a clean tree is marked and not run again on the same tree. The checks must leave the
-    worktree as they found it. The plan and evidence steps still run every command later, as before."""
+def _fail_fast_marked(checks: dict, task_id: str, authoritative: bytes) -> bool:
+    """Whether the PLAN lines and commands that `after: build` runs in the trial merge have a mark on this tree, or
+    are none: only then may the build and compile check before them be resumed (0.14.0)."""
+    try:
+        commands, _ = fail_fast_commands(checks, task_id, authoritative, "checks")
+    except KitError:
+        return False
+    if not commands:
+        return True
+    tree = _RESUME.get("build_tree") if _RESUME is not None else None
+    if tree is None:
+        return True  # build and compile_check are not resumed without the trial's tree
+    mark = stepmarks.load(_RESUME["common"], task_id, stepmarks.key(FAIL_FAST, commands, tree))
+    return mark is not None and mark["step"] == FAIL_FAST
+
+
+def fail_fast_step(checks: dict, task_id: str, cwd: Path, authoritative: bytes, fast: bool = False,
+                   part: str = "all", tree: str = "tree") -> bool:
+    """`gate_runs.fail_fast` (0.14.0): run the task's quick checks (`fail_fast_commands` of `part`) in `cwd`, under
+    the plan step's per-command limit, and stop at the first failure, which is recorded and reported as any step's is
+    (step `fail_fast`). Off (absent), it prints and runs nothing. With step resume on, a pass on clean trees is marked
+    under the identity `_RESUME[tree]` and not run again on the same tree. The checks must leave `cwd` as they found
+    it. The plan and evidence steps still run every command later, in the task worktree, as before."""
     if (checks.get("gate_runs") or {}).get("fail_fast") is None:
         return True
     try:
-        commands, said = fail_fast_commands(checks, task_id, authoritative)
+        commands, said = fail_fast_commands(checks, task_id, authoritative, part)
     except KitError as exc:
-        _out(f"FAILED: {'brief' if fast else 'plan'} {_show(exc)} {EARLY}")
+        _out(f"FAILED: {'brief' if fast else 'plan'} {_show(exc)} {EARLY if part == 'all' else ''}".rstrip())
         return False
     for line in said:
         _out(line)
     if not commands:
-        _out(f"step {FAIL_FAST}: nothing to run")
         return True
-    before = _changes(wt)
+    before = _changes(cwd)
     timeout = step_limit(checks, "plan")
-    if _RESUME is not None:
-        result = _marked_step(FAIL_FAST, commands, wt, task_id=task_id, tree=_RESUME["tree"], timeout=timeout,
+    if _RESUME is not None and _RESUME.get(tree) is not None:
+        result = _marked_step(FAIL_FAST, commands, cwd, task_id=task_id, tree=_RESUME[tree], timeout=timeout,
                               where=stepmarks.where())
     else:
-        result = _step_lines(FAIL_FAST, commands, wt, timeout=timeout)
+        result = _step_lines(FAIL_FAST, commands, cwd, timeout=timeout)
     if not _print_result(result):
         return False
-    changed = [path for path in _changes(wt) if path not in before]
+    changed = [path for path in _changes(cwd) if path not in before]
     if changed:
-        _out(f"FAILED: {FAIL_FAST} the quick checks changed the task worktree: {_show(_listed(changed))}")
+        _out(f"FAILED: {FAIL_FAST} the quick checks changed the tree they ran in: {_show(_listed(changed))}")
         return False
     return True
 
@@ -2856,8 +2892,9 @@ def train(root, task_ids: list[str], no_reuse: bool = False) -> int:
     e2e when a member's change asks for it. Then, member by member in order, in each member's worktree: the PLAN
     commands, produce.py (or a reused record) with `gate_run.train` naming the train, its members, the member's
     position, main and the tree object tested, the drift report and the extensions' steps.
-    With `gate_runs.fail_fast` (0.14.0) each member's quick checks run in its worktree before the shared build; one
-    that fails stops the train before anything is built or tested.
+    With `gate_runs.fail_fast` (0.14.0) each member's quick checks run in its worktree before the shared build (the
+    PLAN lines and commands only with `after: start`; the gate builds no member's worktree); one that fails stops the
+    train before anything is built or tested.
 
     A shared step that fails fails the train: no producer runs, so no member gets a record, and each member's
     single-task re-gate is printed. A member that fails stops the train there: the members before it keep their
@@ -3029,9 +3066,16 @@ def _train_steps(root: Path, checks: dict, members: list[dict], tree_dir: Path, 
     if not ext_check_step(root, checks, members[-1]["branch"], tree_dir):
         state["shared"] = True
         return _shared_failed(ids)
+    after = fail_fast_after(checks)
+    if after == "build":  # the gate builds no member's worktree: only the producer checks run early in a train
+        _out("fail fast: a train runs the PLAN lines and commands early only with gate_runs.fail_fast.after: start "
+             "(the gate builds no member's worktree); here only the producer checks run early")
     for position, m in enumerate(members, 1):  # 0.14.0: each member's quick checks before the shared build
+        if after is None:
+            break
         with keeping(root, m["id"]):
-            passed = fail_fast_step(checks, m["id"], m["wt"], m["authoritative"], m["meta"]["fast"])
+            passed = fail_fast_step(checks, m["id"], m["wt"], m["authoritative"], m["meta"]["fast"],
+                                    "all" if after == "start" else "producer")
         if not passed:
             state["failed"], state["early"] = m["id"], True
             _out(f"FAILED: train {ident} stopped at {m['id']}'s quick checks (gate_runs.fail_fast); nothing was "

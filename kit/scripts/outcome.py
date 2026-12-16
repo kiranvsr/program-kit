@@ -31,7 +31,8 @@ EXIT_RETRYABLE = 75
 INFRA_MARKERS = ("No space left on device", "Cannot allocate memory")  # matched case-insensitively
 KINDS = ("handback", "merge", "remote")
 GATE_RUNS_KEYS = ("timeout_patterns", "resume_passed_steps", "fail_fast")
-FAIL_FAST_KEYS = ("plan", "producer", "commands")  # gate_runs.fail_fast (0.14.0)
+FAIL_FAST_KEYS = ("plan", "producer", "commands", "after")  # gate_runs.fail_fast (0.14.0)
+FAIL_FAST_AFTER = ("build", "start")
 
 
 def _argv_list(value, what: str) -> list[str]:
@@ -41,11 +42,13 @@ def _argv_list(value, what: str) -> list[str]:
 
 
 def parse_fail_fast(value) -> dict | None:
-    """`gate_runs.fail_fast` (0.14.0) as {plan, producer, commands}, or None when absent or false (off).
+    """`gate_runs.fail_fast` (0.14.0) as {plan, producer, commands, after}, or None when absent or false (off).
 
-    `true` is `{plan: true}`. `plan` (default true): the PLAN's `## Exact Commands` lines that are not whole-suite
-    commands; `producer`: the arguments (for example `[--check-table]`) of a read-only run of the task's produce.py;
-    `commands`: the project's own quick argv lists. Each runs in the task worktree before the build."""
+    `true` is `{plan: true, after: build}`. `after`: `build` (default) runs the PLAN lines and commands after the
+    build and compile check, in the trial merge they built; `start` before the build, in the task worktree. `plan`
+    (default true): the PLAN's `## Exact Commands` lines that are not whole-suite commands; `producer`: the
+    arguments (for example `[--check-table]`) of a read-only run of the task's produce.py; `commands`: the project's
+    own quick argv lists. The producer check always runs in the task worktree before the build."""
     if value is None or value is False:
         return None
     if value is True:
@@ -69,10 +72,13 @@ def parse_fail_fast(value) -> dict | None:
     if not isinstance(commands, list):
         raise KitError("checks.yaml: gate_runs.fail_fast.commands must be a list of argv lists")
     commands = [_argv_list(argv, "every gate_runs.fail_fast.commands entry") for argv in commands]
+    after = value.get("after", "build")
+    if after not in FAIL_FAST_AFTER:
+        raise KitError("checks.yaml: gate_runs.fail_fast.after must be build or start")
     if not plan and producer is None and not commands:
         raise KitError("checks.yaml: gate_runs.fail_fast turns nothing on (plan is false, no producer, no commands); "
                        "remove it or set false")
-    return {"plan": plan, "producer": producer, "commands": commands}
+    return {"plan": plan, "producer": producer, "commands": commands, "after": after}
 
 
 def parse(value) -> dict:
