@@ -37,7 +37,8 @@
           "output_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$", "description": "over the full combined stdout and stderr"},
           "output_tail": {"type": "string", "description": "last 2000 characters of that output"},
           "from_gate_step": {"enum": ["test"], "description": "optional (0.5.2): the row was built from the hand-back gate's own test step, which ran this argv at this head (Evidence.reuse_gate_test)"},
-          "gate_step_resumed_at": {"type": "string", "description": "optional (0.8.0, KF-80): with from_gate_step, the time (UTC) of the earlier gate run whose test step passed on this same head, main and checks.yaml, from which the gate took the row instead of running the command"}
+          "gate_step_resumed_at": {"type": "string", "description": "optional (0.8.0, KF-80): with from_gate_step, the time (UTC) of the earlier gate run whose test step passed on this same head, main and checks.yaml, from which the gate took the row instead of running the command"},
+          "gate_step_train": {"type": "string", "pattern": "^T-[0-9a-f]{12}$", "description": "optional (0.13.0): with from_gate_step, the gate train whose shared test step ran this argv on the train's tree; test_scope.parts.changed found that no path differing between that tree and this record's head can change its result"}
         }
       }
     },

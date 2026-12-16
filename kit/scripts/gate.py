@@ -114,7 +114,7 @@ MERGE_KEYS = ("union_files",)  # the `merge` section (0.6.0)
 TIER_KEYS = ("full_paths", "light_paths", "light_ruling")
 SCOPE_KEYS = ("mode", "affected", "always", "package_paths", "full_when", "full_tiers", "merge_check",  # 0.9.0
               "parts")  # 0.10.0
-PARTS_KEYS = ("list", "run", "workers")  # test_scope.parts (0.10.0)
+PARTS_KEYS = ("list", "run", "workers", "changed")  # test_scope.parts (0.10.0; changed 0.13.0)
 PART_MARK = "{part}"
 PARTS_LIST_SECONDS = 600  # the limit of test_scope.parts.list
 SCOPE_MODES = ("full", "affected")
@@ -358,7 +358,10 @@ def _parse_parts(value) -> dict | None:
     `list` is one argv printing the suite's parts, one per line (a workspace's packages that have tests); `run` is the
     argv that tests one part, with an element holding `{part}`; `workers` (1 to 64, default 1) how many parts run at
     once. When the test step runs the full suite it runs `run` once per listed part instead of `test`, so each part's
-    exit and output are kept on their own and a PLAN command or a producer that runs the same argv takes them."""
+    exit and output are kept on their own and a PLAN command or a producer that runs the same argv takes them.
+    `changed` (0.13.0, optional, absent by default) is one argv with `{base}` in an element: run in a gate train's
+    tree with `{base}` a member's head, every word it prints names a part whose result may differ between the two
+    trees; the other parts' results serve that member as they serve a solo gate (`train_member_reuse`)."""
     if value is None:
         return None
     if not isinstance(value, dict):
@@ -377,7 +380,16 @@ def _parse_parts(value) -> dict | None:
     if not (isinstance(workers, int) and not isinstance(workers, bool) and 1 <= workers <= evidence_module.MAX_WORKERS):
         raise KitError(f"checks.yaml: test_scope.parts.workers must be a whole number from 1 to "
                        f"{evidence_module.MAX_WORKERS}")
-    return {"list": list(listing), "run": list(run), "workers": workers}
+    found = {"list": list(listing), "run": list(run), "workers": workers}
+    changed = value.get("changed")
+    if changed is not None:
+        if not (isinstance(changed, list) and changed and all(isinstance(part, str) and part for part in changed)):
+            raise KitError("checks.yaml: test_scope.parts.changed must be one argv list of non-empty strings")
+        if not any(BASE_MARK in part for part in changed):
+            raise KitError(f"checks.yaml: test_scope.parts.changed must hold {BASE_MARK} in an element, the train "
+                           "member's head the parts changed since")
+        found["changed"] = list(changed)
+    return found
 
 
 def part_commands(checks: dict, cwd: Path) -> tuple[list[tuple[list[str], int]] | None, list[str],
@@ -508,10 +520,12 @@ def gate_run(checks: dict, train: dict | None = None) -> dict | None:
 
 
 def test_step_file(checks: dict, root: Path, head: str, sink: list, task_id: str, task_head: str,
-                   context: dict | None) -> dict:
+                   context: dict | None, member: dict | None = None) -> dict:
     """The file PK_GATE_TEST_RESULTS names (0.5.2): the test step's commands in `root` at `head`. From 0.9.0 an
     affected or empty run's entries are `partial` and `scope` says the mode, so no producer takes them for the full
-    suite; `gate_run` (with the task and head it is for) is what the producer's record says of this gate run."""
+    suite; `gate_run` (with the task and head it is for) is what the producer's record says of this gate run.
+    `member` (0.13.0, a gate train's member): {root, head, train, commands}, the test-step entries that serve the
+    member's own worktree at its own head (`train_member_reuse`)."""
     plan = checks.get("test_run")
     partial = bool(plan and plan["partial"])
     data = {"root": str(root), "head": head,
@@ -522,12 +536,97 @@ def test_step_file(checks: dict, root: Path, head: str, sink: list, task_id: str
         data.update(gate_run=context, task_id=task_id, task_head=task_head)
     if (checks.get("evidence") or {}).get("producer_reuse_test"):  # 0.10.0: the producer's run_command takes them
         data["producer_reuse"] = True
+    if member is not None:
+        data["member"] = member
     return data
 
 
 def _full_entries(entries: list | None) -> list | None:
     """The test-step entries that are the full suite's: an affected run's are partial and never stand for it."""
     return None if entries is None else [entry for entry in entries if not entry.get("partial")]
+
+
+def part_of(run: list[str], argv: list[str]) -> str | None:
+    """The part `argv` tests when it is `test_scope.parts.run` with `{part}` filled in, else None (0.13.0)."""
+    if len(run) != len(argv):
+        return None
+    name = None
+    for template, value in zip(run, argv):
+        if PART_MARK not in template:
+            if template != value:
+                return None
+            continue
+        pieces = [re.escape(piece) for piece in template.split(PART_MARK)]
+        match = re.fullmatch(pieces[0] + "(?P<part>.+)" + pieces[1] + "".join(
+            "(?P=part)" + piece for piece in pieces[2:]), value, re.DOTALL)
+        if match is None or (name is not None and match["part"] != name):
+            return None
+        name = match["part"]
+    if name is None or [template.replace(PART_MARK, name) for template in run] != list(argv):
+        return None
+    return name
+
+
+def train_reuse_judgement(checks: dict, sink: list, differing: list[str],
+                          changed: set[str] | None, why: str = "") -> tuple[list, str]:
+    """(the test-step entries a gate train's member may take as its own, the reason) (0.13.0).
+
+    `differing` lists the paths that differ between the member's head and the tree the train tested; `changed` the
+    parts `test_scope.parts.changed` named for them, or None when it did not run or failed (`why`). An entry serves
+    the member only when its result could not differ between the two trees: the trees are the same, or the entry
+    is a part's (`test_scope.parts.run`) that `changed` did not name, no differing path is under `full_when` (or
+    the kit's own always-full paths), and a differing path under `package_paths` made `changed` name some part.
+    The same trust `test_scope.mode: affected` puts in `test_scope.affected`; anything else serves nothing."""
+    full = _full_entries(sink) or []
+    if not full:
+        return [], "the train's test step did not run the full suite"
+    if not differing:
+        return full, "the member's tree is the tree the train tested"
+    scope = checks["test_scope"]
+    for path in differing:
+        entry = _under(path, scope["full_when"]) or _under(path, BUILTIN_FULL)
+        if entry:
+            return [], f"{path} differs and matches full_when {entry}"
+    if changed is None:
+        return [], why or "test_scope.parts.changed did not run"
+    named = [(entry, part_of(scope["parts"]["run"], entry["argv"])) for entry in full]
+    if not any(name for _, name in named):
+        return [], "the train's test step did not run by parts"
+    packaged = [path for path in differing if _under(path, scope["package_paths"])]
+    if packaged and not changed:
+        return [], f"{packaged[0]} differs under package_paths but test_scope.parts.changed named no part"
+    taken = [entry for entry, name in named if name is not None and name not in changed]
+    said = _listed(sorted(changed), 6) if changed else "none"
+    return taken, (f"{len(differing)} path(s) differ from the train's tree; parts that may change: {said}")
+
+
+def train_member_reuse(checks: dict, tree_dir: Path, tip: str, head: str, sink: list) -> tuple[list | None, str]:
+    """(the test-step entries of a gate train that serve the member at `head`, a line saying so), or (None, "")
+    when `test_scope.parts.changed` is not set: then nothing serves a member, as before 0.13.0 (`train_reuse_judgement`
+    decides; the command runs in the train's tree `tree_dir`, whose commit `tip` has `head` as an ancestor)."""
+    scope = checks.get("test_scope") or {}
+    parts = scope.get("parts") or {}
+    if not parts.get("changed"):
+        return None, ""
+    changed, why = None, ""
+    try:
+        if subprocess.run(["git", "-C", str(tree_dir), "merge-base", "--is-ancestor", head, tip],
+                          capture_output=True).returncode != 0:
+            raise KitError(f"{head[:12]} is not in the train's tree")
+        differing = changed_paths(tree_dir, head, tip)
+    except KitError as exc:
+        return [], f"train reuse: none ({_show(exc)})"
+    if differing:
+        argv = _render(parts["changed"], head, scope.get("always") or [])
+        code, output = run_argv(argv, tree_dir, timeout=PARTS_LIST_SECONDS)
+        if code == 0:
+            changed = set(output.split())
+        else:
+            why = f"test_scope.parts.changed {_show(' '.join(argv))} gave {exit_text(code)}"
+    taken, reason = train_reuse_judgement(checks, sink, differing, changed, why)
+    if not taken:
+        return [], f"train reuse: none ({reason})"
+    return taken, f"train reuse: {len(taken)} test-step result(s) serve this member ({reason})"
 
 
 def changed_paths(root: Path, base: str, tip: str) -> list[str]:
@@ -1117,7 +1216,8 @@ def _step_lines(step: str, commands: list[tuple[list[str], int]], cwd: Path, env
         if found is not None:
             code, output = found["exit"], found["output"]
             said = f", resumed from the run of {found['resumed_at']}" if found.get("resumed_at") else ""  # 0.8.0, KF-80
-            lines.append(f"step {step}: {' '.join(argv)} reused from the test step ({exit_text(code)}{said})")
+            source = f"train {found['train']}'s test step" if found.get("train") else "the test step"  # 0.13.0
+            lines.append(f"step {step}: {' '.join(argv)} reused from {source} ({exit_text(code)}{said})")
         else:
             started = time.monotonic()
             with tracking(f"gate step {step}"):  # 0.6.2, KF-60: pk sweep finds a step a killed gate left
@@ -2869,9 +2969,14 @@ def _train_steps(root: Path, checks: dict, members: list[dict], tree_dir: Path, 
             context = {"kind": "train", "test_scope": scope_record(checks["test_run"]),
                        "train": trains.context(ident, order, position, main, tree)}
             path = results / f"test-step-{position}.json"
-            write_json(path, test_step_file(checks, tree_dir, tip, sink, m["id"], m["sha"], context))
+            taken, said = train_member_reuse(checks, tree_dir, tip, m["sha"], sink)  # 0.13.0
+            if said:
+                _out(said)
+            member = {"root": str(m["wt"]), "head": m["sha"], "train": ident,
+                      "commands": [dict(entry, train=ident) for entry in taken]} if taken else None
+            write_json(path, test_step_file(checks, tree_dir, tip, sink, m["id"], m["sha"], context, member))
             with keeping(root, m["id"]):
-                passed = _train_member(checks, m, path, context, no_reuse)
+                passed = _train_member(checks, m, path, context, no_reuse, member)
             if not passed:
                 state["failed"] = m["id"]
                 _out(f"FAILED: train {ident} stopped at {m['id']}; the members before it keep their records")
@@ -2898,9 +3003,10 @@ def _shared_failed(task_ids: list[str]) -> int:
     return 1
 
 
-def _train_member(checks: dict, m: dict, path: Path, context: dict, no_reuse: bool) -> bool:
+def _train_member(checks: dict, m: dict, path: Path, context: dict, no_reuse: bool,
+                  member: dict | None = None) -> bool:
     """One member's own steps in its worktree: PLAN commands, produce.py (or a reused record), the train check of the
-    new record and the drift report."""
+    new record and the drift report. `member` (0.13.0): the test-step entries that serve this member's worktree."""
     wt, task_id = m["wt"], m["id"]
     reused = _reusable(checks, task_id, wt, no_reuse)
     limit = STEP_TIMEOUT
@@ -2919,8 +3025,10 @@ def _train_member(checks: dict, m: dict, path: Path, context: dict, no_reuse: bo
     if not plan:
         _out(f'FAILED: {"brief" if m["meta"]["fast"] else "plan"} no commands under "{PLAN_SECTION}"')
         return False
-    # The shared test step ran on the train's tree, not in this worktree: no PLAN command takes its result.
-    if not _run_commands("plan", plan, wt, timeout=step_limit(checks, "plan")):
+    # The shared test step ran on the train's tree, not in this worktree: a PLAN command takes only the results
+    # `train_member_reuse` found to serve this member's own tree (0.13.0, test_scope.parts.changed).
+    recorded = member["commands"] if member and checks["evidence"]["plan_reuse_test"] and reused is None else None
+    if not _run_commands("plan", plan, wt, recorded=recorded, timeout=step_limit(checks, "plan")):
         return False
     env = dict(os.environ, **{evidence_module.GATE_TEST_ENV: str(path)})
     if not _evidence_step(wt, task_id, env=env, reused=reused, limit=limit, gate_run=context):

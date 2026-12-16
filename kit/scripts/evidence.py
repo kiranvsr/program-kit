@@ -542,7 +542,7 @@ class Evidence(_MirrorCleanup):
         if _early():  # 0.10.0: the run beside the gate's test step judges planted bugs only
             return self._early_row(label, argv, expect)
         if cwd is None:  # 0.10.0: evidence.producer_reuse_test, said by the gate's test-step file
-            found = gate_test_output(self.root, self.head, argv, with_resumed=True, producer=True)
+            found = _gate_test_entry(self.root, self.head, argv, producer=True)
             if found is not None:
                 return self._gate_row(label, argv, expect, parse, found)
         code, output = run_argv(argv, Path(cwd) if cwd is not None else self.root, timeout=timeout)
@@ -550,11 +550,15 @@ class Evidence(_MirrorCleanup):
         self.commands.append(record)
         return record
 
-    def _gate_row(self, label: str, argv: list[str], expect: int, parse, found: tuple) -> dict:
-        """The row of a command the gate's test step ran (0.5.2): `from_gate_step`, and the resumed time (0.8.0)."""
-        record = {**self._command_record(label, argv, expect, parse, *found[:2]), "from_gate_step": "test"}
-        if len(found) == 3:  # 0.8.0, KF-80: the gate resumed its test step from an earlier run of this tree
-            record["gate_step_resumed_at"] = found[2]
+    def _gate_row(self, label: str, argv: list[str], expect: int, parse, found: dict) -> dict:
+        """The row of a command the gate's test step ran (0.5.2): `from_gate_step`, the resumed time (0.8.0) and,
+        for a gate train's member, the train whose test step ran it on the train's tree (0.13.0)."""
+        record = {**self._command_record(label, argv, expect, parse, found["exit"], found["output"]),
+                  "from_gate_step": "test"}
+        if "resumed_at" in found:  # 0.8.0, KF-80: the gate resumed its test step from an earlier run of this tree
+            record["gate_step_resumed_at"] = found["resumed_at"]
+        if "train" in found:  # 0.13.0: test_scope.parts.changed found the result to hold for this member's tree
+            record["gate_step_train"] = found["train"]
         self.commands.append(record)
         return record
 
@@ -605,7 +609,7 @@ class Evidence(_MirrorCleanup):
         argv = _argv(argv, "command")
         if _early():
             return self._early_row(label, argv, expect)
-        found = gate_test_output(self.root, self.head, argv, with_resumed=True)
+        found = _gate_test_entry(self.root, self.head, argv)
         if found is None:
             return self.run_command(label, argv, expect=expect, parse=parse, timeout=timeout)
         return self._gate_row(label, argv, expect, parse, found)
@@ -1163,8 +1167,26 @@ def gate_test_output(root, head: str, argv: list[str], with_resumed: bool = Fals
     the caller runs the command itself. A command the gate took from a mark of an earlier run (0.8.0, KF-80) carries
     `resumed_at`; with `with_resumed` that time is a third item of the result. With `producer` (0.10.0, a plain
     `run_command`) the file must also say `producer_reuse: true`, which the gate writes when main's checks.yaml has
-    `evidence.producer_reuse_test`.
+    `evidence.producer_reuse_test`. From 0.13.0 a gate train's file may also hold a `member` block
+    `{"root", "head", "train", "commands"}`: the entries that serve that member's own root and head.
     """
+    found = _gate_test_entry(root, head, argv, producer)
+    if found is None:
+        return None
+    return (found["exit"], found["output"]) + ((found["resumed_at"],) if with_resumed and "resumed_at" in found
+                                               else ())
+
+
+_TRAIN_ID = re.compile(r"T-[0-9a-f]{12}\Z")
+
+
+def _same_root(value, root) -> bool:
+    return isinstance(value, str) and Path(value).resolve() == Path(root).resolve()
+
+
+def _gate_test_entry(root, head: str, argv: list[str], producer: bool = False) -> dict | None:
+    """{exit, output, resumed_at?, train?} of `argv` from the gate's test-step file (`gate_test_output`); `train`
+    names the gate train whose test step ran it on the train's tree, for a member it serves (0.13.0)."""
     name = os.environ.get(GATE_TEST_ENV)
     if not name:
         return None
@@ -1172,19 +1194,31 @@ def gate_test_output(root, head: str, argv: list[str], with_resumed: bool = Fals
         data = read_json(Path(name))
     except KitError:
         return None
-    if not isinstance(data, dict) or data.get("head") != head or not isinstance(data.get("root"), str) \
-            or Path(data["root"]).resolve() != Path(root).resolve() or not isinstance(data.get("commands"), list):
+    if not isinstance(data, dict):
+        return None
+    block, train = data, None
+    if data.get("head") != head or not _same_root(data.get("root"), root):
+        block = data.get("member")
+        if not (isinstance(block, dict) and block.get("head") == head and _same_root(block.get("root"), root)
+                and isinstance(block.get("train"), str) and _TRAIN_ID.match(block["train"])):
+            return None
+        train = block["train"]
+    if not isinstance(block.get("commands"), list):
         return None
     if producer and data.get("producer_reuse") is not True:
         return None
     scope = data.get("scope")
     if scope is not None and (not isinstance(scope, dict) or scope.get("mode") != "full"):
         return None  # 0.9.0: an affected (or no) test run is never the full suite a producer asks for
-    for command in data["commands"]:
+    for command in block["commands"]:
         if isinstance(command, dict) and command.get("argv") == argv and _is_int(command.get("exit")) \
                 and isinstance(command.get("output"), str) and command.get("partial") is not True:
-            return (command["exit"], command["output"]) + ((command["resumed_at"],) if isinstance(
-                command.get("resumed_at"), str) and with_resumed else ())
+            found = {"exit": command["exit"], "output": command["output"]}
+            if isinstance(command.get("resumed_at"), str):
+                found["resumed_at"] = command["resumed_at"]
+            if train is not None:
+                found["train"] = train
+            return found
     return None
 
 
@@ -1610,6 +1644,9 @@ def validate_results(data) -> list[str]:
             bad(where, "from_gate_step must be test, the only gate step whose output a producer reuses")
         if "gate_step_resumed_at" in cmd and not isinstance(cmd["gate_step_resumed_at"], str):
             bad(where, "gate_step_resumed_at must be a string")
+        if "gate_step_train" in cmd and not (cmd.get("from_gate_step") == "test" and isinstance(
+                cmd["gate_step_train"], str) and _TRAIN_ID.match(cmd["gate_step_train"])):
+            bad(where, "gate_step_train must be a train id (T-<12 hex>) on a row with from_gate_step")
         flags.append(cmd["as_expected"])
     if isinstance(data["all_commands_as_expected"], bool) and data["all_commands_as_expected"] != all(flags):
         bad("all_commands_as_expected", f"is {data['all_commands_as_expected']} but the commands give {all(flags)}")
