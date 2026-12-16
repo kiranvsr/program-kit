@@ -2855,6 +2855,8 @@ def train(root, task_ids: list[str], no_reuse: bool = False) -> int:
     e2e when a member's change asks for it. Then, member by member in order, in each member's worktree: the PLAN
     commands, produce.py (or a reused record) with `gate_run.train` naming the train, its members, the member's
     position, main and the tree object tested, the drift report and the extensions' steps.
+    With `gate_runs.fail_fast` (0.14.0) each member's quick checks run in its worktree before the shared build; one
+    that fails stops the train before anything is built or tested.
 
     A shared step that fails fails the train: no producer runs, so no member gets a record, and each member's
     single-task re-gate is printed. A member that fails stops the train there: the members before it keep their

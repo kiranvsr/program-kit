@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased
+
+Gates that fail fast. A hand-back gate runs the whole test suite before it runs a task's own checks, its plan commands and its producer. So a task with a type error, a lint error, a failing small test file or a planted-bug table its producer cannot read was refused only after the full suite had run, which in a large project takes about two hours a time. Measured over one day, those late refusals cost about eleven hours of gate machine time. With one new setting, those cheap checks run first and a gate stops within minutes at the first one that fails.
+
+- **What it does.** Before the build and the test step, the gate runs the task's quick checks in the task's worktree, one after another: the lines under the plan's `## Exact Commands` that are not whole-suite commands (any line that is one of your `test` commands, or `test_scope.parts.run` with a part filled in, is left to the test step), then the commands you list yourself, then your producer with the arguments you name (for example `--check-table`), when you name them. Each runs under the plan step's time limit and must exit as the plan says. A plan that cannot be read, or lists no command, is refused here too.
+- **The same failure as any step.** The first check that fails ends the gate with the usual tail of its output, the kept full log and the outcome line `gate outcome: fail, ... at fail_fast`, so retries, outcome classes and `pk remote gate` treat it as any failed step. A check that leaves the task's worktree changed fails the gate.
+- **Nothing proven changes.** The plan step and the producer still run every command later, as before; the early run only stops a gate sooner. The cheap refusals the gate already made before the build are unchanged.
+- **Resume and trains.** With `gate_runs.resume_passed_steps` on, a passed early step is remembered and not run again on a re-run of the same tree. In a gate train (`pk gate train`, `pk remote gate --train`) each member's quick checks run in order before the shared build and test steps; a member that fails stops the train there, nothing is built or tested, and every member is named for a re-gate.
+
+### Turning it on
+
+| Setting | What it turns on |
+| --- | --- |
+| `gate_runs.fail_fast: true` | The plan's quick lines run before the build. Absent or `false`, gates run exactly as before. |
+| `gate_runs.fail_fast.plan` | `true` by default when `fail_fast` is a mapping; `false` leaves the plan's lines to the plan step alone. |
+| `gate_runs.fail_fast.commands` | A list of argv lists: your own quick checks (a type check, a lint) that the plans do not list. |
+| `gate_runs.fail_fast.producer` | The arguments of a read-only run of each task's producer, for example `[--check-table]`. Your producer must check and exit without writing anything. |
+
+### Upgrading from 0.13.0
+
+`sh install.sh /path/to/your-repo --upgrade`. Nothing changes until you add `gate_runs.fail_fast` to your checks file. Before you turn on `producer`, make sure every producer accepts the argument you name and writes nothing with it. A plan line that needs files only the test step creates fails early; move such checks out of the plan, or turn `plan` off and list the quick ones under `commands`.
+
 ## 0.13.0
 
 Faster gate trains. A train tests main with every member merged once, then runs each member's own plan commands and producer in the member's worktree. Those never took the train's test results, because a member's own tree is never the tree the train tested, so each member ran its package suites twice more, one member after another. Measured on a three-member train, that came to about three and a half hours a member and twelve hours in all. With one new setting, a member now takes a package's result from the train whenever nothing that differs between the two trees can change it.
