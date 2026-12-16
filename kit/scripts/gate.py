@@ -2332,6 +2332,8 @@ def _run_steps_resuming(checks: dict, task_id: str, wt: Path, trial: Path, autho
         warning = plant_estimate(wt, task_id, limit=limit)
         if warning:
             _out(warning)
+    if not fail_fast_step(checks, task_id, wt, authoritative, meta["fast"]):  # 0.14.0: before the build and the test step
+        return 1
     for step in ("build", "compile_check"):
         if _RESUME is not None:
             ok = _print_result(_gate_step(step, checks, trial, None, "build_tree"))
@@ -2629,6 +2631,83 @@ def _early_evidence(wt: Path, task_id: str) -> bool:
     return True
 
 
+FAIL_FAST = "fail_fast"  # the step of gate_runs.fail_fast (0.14.0): a task's quick checks, before the build
+
+
+def whole_suite(checks: dict, argv: list[str]) -> bool:
+    """Whether `argv` is a command the test step itself runs: one of `test`, of this run's test plan, or
+    `test_scope.parts.run` with a part filled in (0.14.0). Such a PLAN line is never a quick check."""
+    argv = list(argv)
+    if argv in [list(item) for item in checks.get("test") or []]:
+        return True
+    if argv in [list(item) for item, _ in (checks.get("test_run") or {}).get("commands") or []]:
+        return True
+    run = ((checks.get("test_scope") or {}).get("parts") or {}).get("run")
+    return bool(run) and part_of(run, argv) is not None
+
+
+def fail_fast_commands(checks: dict, task_id: str, authoritative: bytes) -> tuple[list[tuple[list[str], int]], list[str]]:
+    """(the quick checks `gate_runs.fail_fast` runs before the build, in order; the lines saying what) (0.14.0).
+
+    The PLAN's `## Exact Commands` lines that are not whole-suite commands (`whole_suite`), with their expected exits;
+    then `fail_fast.commands`; then the task's producer with `fail_fast.producer`'s arguments. KitError when the PLAN
+    does not parse or lists no command: what the plan step would refuse after the test step."""
+    config = (checks.get("gate_runs") or {}).get("fail_fast")
+    if config is None:
+        return [], []
+    commands, said = [], []
+    if config["plan"]:
+        plan = parse_plan(drop_bom(authoritative.decode("utf-8", "replace")))
+        if not plan:
+            raise KitError(f'no commands under "{PLAN_SECTION}"')
+        quick = [(argv, expect) for argv, expect in plan if not whole_suite(checks, argv)]
+        commands += quick
+        left = len(plan) - len(quick)
+        said.append(f"fail fast: {len(quick)} PLAN line(s) early" + (
+            f"; {left} whole-suite line(s) left to the test and plan steps" if left else ""))
+    commands += [(list(argv), 0) for argv in config["commands"]]
+    if config["commands"]:
+        said.append(f"fail fast: {len(config['commands'])} command(s) of gate_runs.fail_fast.commands")
+    if config["producer"] is not None:
+        commands.append((["python3", f"program/evidence/{task_id}/produce.py", *config["producer"]], 0))
+        said.append(f"fail fast: the producer with {' '.join(config['producer'])}")
+    return commands, said
+
+
+def fail_fast_step(checks: dict, task_id: str, wt: Path, authoritative: bytes, fast: bool = False) -> bool:
+    """`gate_runs.fail_fast` (0.14.0): run the task's quick checks (`fail_fast_commands`) in its worktree before the
+    build and the test step, under the plan step's per-command limit, and stop at the first failure, which is
+    recorded and reported as any step's is (step `fail_fast`). Off (absent), it prints and runs nothing. With step
+    resume on, a pass on a clean tree is marked and not run again on the same tree. The checks must leave the
+    worktree as they found it. The plan and evidence steps still run every command later, as before."""
+    if (checks.get("gate_runs") or {}).get("fail_fast") is None:
+        return True
+    try:
+        commands, said = fail_fast_commands(checks, task_id, authoritative)
+    except KitError as exc:
+        _out(f"FAILED: {'brief' if fast else 'plan'} {_show(exc)} {EARLY}")
+        return False
+    for line in said:
+        _out(line)
+    if not commands:
+        _out(f"step {FAIL_FAST}: nothing to run")
+        return True
+    before = _changes(wt)
+    timeout = step_limit(checks, "plan")
+    if _RESUME is not None:
+        result = _marked_step(FAIL_FAST, commands, wt, task_id=task_id, tree=_RESUME["tree"], timeout=timeout,
+                              where=stepmarks.where())
+    else:
+        result = _step_lines(FAIL_FAST, commands, wt, timeout=timeout)
+    if not _print_result(result):
+        return False
+    changed = [path for path in _changes(wt) if path not in before]
+    if changed:
+        _out(f"FAILED: {FAIL_FAST} the quick checks changed the task worktree: {_show(_listed(changed))}")
+        return False
+    return True
+
+
 def _accepted_late_work(wt: Path, task_id: str) -> None:
     """Before the long run: when QA accepted the latest results record and the branch went on after its head, say
     what pk merge would refuse (`latework`): this run writes a new record, which QA must accept again."""
@@ -2817,7 +2896,8 @@ def train(root, task_ids: list[str], no_reuse: bool = False) -> int:
             failure = _FAILURE if (state["shared"] or state["failed"] == task_id) else None
             reason = (failure["reason"] if failure else _show(refusal) if refusal
                       else f"train refused before its steps ran" if not state["members"]
-                      else "an earlier member of the train failed")
+                      else f"{state['failed']} failed its quick checks before the shared steps"
+                      if state.get("early") else "an earlier member of the train failed")
             rec = outcome.record(task_id=task_id, kind="handback", result="fail",
                                  cls=failure["cls"] if failure else "refused",
                                  step=failure["step"] if failure else _REFUSED_AT, reason=reason, head=head,
@@ -2946,6 +3026,16 @@ def _train_steps(root: Path, checks: dict, members: list[dict], tree_dir: Path, 
     if not ext_check_step(root, checks, members[-1]["branch"], tree_dir):
         state["shared"] = True
         return _shared_failed(ids)
+    for position, m in enumerate(members, 1):  # 0.14.0: each member's quick checks before the shared build
+        with keeping(root, m["id"]):
+            passed = fail_fast_step(checks, m["id"], m["wt"], m["authoritative"], m["meta"]["fast"])
+        if not passed:
+            state["failed"], state["early"] = m["id"], True
+            _out(f"FAILED: train {ident} stopped at {m['id']}'s quick checks (gate_runs.fail_fast); nothing was "
+                 "built or tested, so no member gets a record")
+            for line in regate_lines(ids):
+                _out(line)
+            return 1
     for step in ("build", "compile_check"):
         if not _run_commands(step, _commands(checks[step]), tree_dir, timeout=step_limit(checks, step)):
             state["shared"] = True

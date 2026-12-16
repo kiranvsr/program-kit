@@ -44,7 +44,8 @@ class Classify(unittest.TestCase):
 
 class Parse(unittest.TestCase):
     def test_absent_gives_defaults(self):
-        self.assertEqual(outcome.parse(None), {"timeout_patterns": [], "resume_passed_steps": False})
+        self.assertEqual(outcome.parse(None), {"timeout_patterns": [], "resume_passed_steps": False,
+                                                 "fail_fast": None})
 
     def test_bad_regex_is_refused(self):
         with self.assertRaisesRegex(KitError, "gate_runs.timeout_patterns"):

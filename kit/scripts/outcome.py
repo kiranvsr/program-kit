@@ -12,6 +12,7 @@ step, a full disk) and `timeout` (a step ran out of time). `infra` and `timeout`
 Each run writes `<git common dir>/pk-logs/<ID>/<stamp>-outcome.json` beside the kept logs (`keptlogs`). A retryable
 failure that repeats at the same head, main and step is `test` the second time, so an agent never retries forever.
 `checks.yaml` may name `gate_runs.timeout_patterns` (regular expressions that mark a project's own timeout output).
+`gate_runs.fail_fast` (0.14.0, off when absent) runs a task's quick checks before the build (`gate.fail_fast_step`).
 """
 from __future__ import annotations
 
@@ -29,11 +30,54 @@ RETRYABLE = ("infra", "timeout")
 EXIT_RETRYABLE = 75
 INFRA_MARKERS = ("No space left on device", "Cannot allocate memory")  # matched case-insensitively
 KINDS = ("handback", "merge", "remote")
-GATE_RUNS_KEYS = ("timeout_patterns", "resume_passed_steps")
+GATE_RUNS_KEYS = ("timeout_patterns", "resume_passed_steps", "fail_fast")
+FAIL_FAST_KEYS = ("plan", "producer", "commands")  # gate_runs.fail_fast (0.14.0)
+
+
+def _argv_list(value, what: str) -> list[str]:
+    if not (isinstance(value, list) and value and all(isinstance(part, str) and part for part in value)):
+        raise KitError(f"checks.yaml: {what} must be one argv list of non-empty strings")
+    return list(value)
+
+
+def parse_fail_fast(value) -> dict | None:
+    """`gate_runs.fail_fast` (0.14.0) as {plan, producer, commands}, or None when absent or false (off).
+
+    `true` is `{plan: true}`. `plan` (default true): the PLAN's `## Exact Commands` lines that are not whole-suite
+    commands; `producer`: the arguments (for example `[--check-table]`) of a read-only run of the task's produce.py;
+    `commands`: the project's own quick argv lists. Each runs in the task worktree before the build."""
+    if value is None or value is False:
+        return None
+    if value is True:
+        value = {}
+    if not isinstance(value, dict):
+        raise KitError("checks.yaml: gate_runs.fail_fast must be true, false or a mapping of "
+                       + ", ".join(FAIL_FAST_KEYS))
+    unknown = sorted(str(key) for key in value if key not in FAIL_FAST_KEYS)
+    if unknown:
+        raise KitError(f"checks.yaml: gate_runs.fail_fast: unknown key {', '.join(unknown)} "
+                       f"(expected {', '.join(FAIL_FAST_KEYS)})")
+    plan = value.get("plan", True)
+    if not isinstance(plan, bool):
+        raise KitError("checks.yaml: gate_runs.fail_fast.plan must be true or false")
+    producer = value.get("producer")
+    if producer is not None:
+        producer = _argv_list(producer, "gate_runs.fail_fast.producer")
+    commands = value.get("commands")
+    if commands is None:
+        commands = []
+    if not isinstance(commands, list):
+        raise KitError("checks.yaml: gate_runs.fail_fast.commands must be a list of argv lists")
+    commands = [_argv_list(argv, "every gate_runs.fail_fast.commands entry") for argv in commands]
+    if not plan and producer is None and not commands:
+        raise KitError("checks.yaml: gate_runs.fail_fast turns nothing on (plan is false, no producer, no commands); "
+                       "remove it or set false")
+    return {"plan": plan, "producer": producer, "commands": commands}
 
 
 def parse(value) -> dict:
-    """The `gate_runs` section: {timeout_patterns: [compiled regex], resume_passed_steps: bool}; None gives [], False."""
+    """The `gate_runs` section: {timeout_patterns: [compiled regex], resume_passed_steps: bool, fail_fast: dict or
+    None}; None gives [], False, None."""
     if value is None:
         value = {}
     if not isinstance(value, dict):
@@ -58,7 +102,8 @@ def parse(value) -> dict:
         resume = False
     if not isinstance(resume, bool):
         raise KitError("checks.yaml: gate_runs.resume_passed_steps must be true or false")
-    return {"timeout_patterns": patterns, "resume_passed_steps": resume}
+    return {"timeout_patterns": patterns, "resume_passed_steps": resume,
+            "fail_fast": parse_fail_fast(value.get("fail_fast"))}
 
 
 def classify(step: str, argv: list[str], code: int, output: str, patterns: list) -> tuple[str, str]:

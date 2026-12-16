@@ -2,8 +2,8 @@
 """Marks of gate steps that passed on a tree (0.8.0, KF-80), standard library only.
 
 With `gate_runs.resume_passed_steps: true` in `checks.yaml`, the hand-back gate leaves one mark for each of the steps
-build, compile_check, test, scan and extra_gate that passed on a clean tree, and a later gate run on the same tree
-does not run that step again; it prints that it passed earlier. A mark is the file
+build, compile_check, test, scan, extra_gate (and from 0.14.0 fail_fast) that passed on a clean tree, and a later gate
+run on the same tree does not run that step again; it prints that it passed earlier. A mark is the file
 
     <git common dir>/pk-logs/<ID>/steps/<key>.json      {key, step, at, where, entries}
 
@@ -27,7 +27,7 @@ from pathlib import Path
 import keptlogs
 from common import KitError
 
-RESUMABLE = ("build", "compile_check", "test", "scan", "extra_gate")
+RESUMABLE = ("build", "compile_check", "test", "scan", "extra_gate", "fail_fast")  # fail_fast: 0.14.0
 DIR = "steps"
 _KEY = re.compile(r"[0-9a-f]{64}\Z")
 NAME = re.compile(r"[0-9a-f]{64}\.json\Z")  # a mark's file name; anything else in the folder is never sent or taken
