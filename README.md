@@ -79,7 +79,7 @@ python3 kit/scripts/pk.py doctor                   # prints "doctor: ok"
 
 Put your brief in `program/BRIEF.md`, commit, and point your agent at `kit/playbooks/00_START.md`.
 
-**Existing repository.** From a copy of this repository:
+**Existing repository.** The kit works on a branch named `main`; rename yours first if it is not (`git branch -m main`). From a copy of this repository:
 
 ```
 sh install.sh /path/to/your-repo --preset python
