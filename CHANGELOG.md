@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.14.0
 
 Gates that fail fast. A hand-back gate runs the whole test suite before it runs a task's own checks, its plan commands and its producer. So a task with a type error, a lint error, a failing small test file or a planted-bug table its producer cannot read was refused only after the full suite had run, which in a large project can take hours each time, and a busy day can lose many hours of gate machine time this way. With one new setting, those cheap checks run before the test step and a gate stops within minutes at the first one that fails.
 
