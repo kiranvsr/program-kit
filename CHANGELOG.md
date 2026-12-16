@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.13.0
 
 Faster gate trains. A train tests main with every member merged once, then runs each member's own plan commands and producer in the member's worktree. Those never took the train's test results, because a member's own tree is never the tree the train tested, so each member ran its package suites twice more, one member after another. Measured on a three-member train, that came to about three and a half hours a member and twelve hours in all. With one new setting, a member now takes a package's result from the train whenever nothing that differs between the two trees can change it.
 
