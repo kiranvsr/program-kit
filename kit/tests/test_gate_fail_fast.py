@@ -118,7 +118,8 @@ class StepTests(unittest.TestCase):
 
     def test_a_failing_quick_line_fails_the_step_and_is_recorded_as_its_failure(self):
         rc, out = run_quiet(gate.fail_fast_step, self.checks(), TASK, self.wt,
-                            self.plan(f"{PY} -c \"print('fine')\"", f"{PY} -c \"print('type error'); raise SystemExit(2)\""))
+                            self.plan(f"{PY} -c \"print('fine')\"",
+                                      f"{PY} -c \"print('type error'); raise SystemExit(2)\""))
         self.assertFalse(rc)
         self.assertIn("FAILED: fail_fast", out)
         self.assertIn("(exit 2)", out)

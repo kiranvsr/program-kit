@@ -2332,7 +2332,7 @@ def _run_steps_resuming(checks: dict, task_id: str, wt: Path, trial: Path, autho
         warning = plant_estimate(wt, task_id, limit=limit)
         if warning:
             _out(warning)
-    if not fail_fast_step(checks, task_id, wt, authoritative, meta["fast"]):  # 0.14.0: before the build and the test step
+    if not fail_fast_step(checks, task_id, wt, authoritative, meta["fast"]):  # 0.14.0: before the build and tests
         return 1
     for step in ("build", "compile_check"):
         if _RESUME is not None:
@@ -2646,7 +2646,8 @@ def whole_suite(checks: dict, argv: list[str]) -> bool:
     return bool(run) and part_of(run, argv) is not None
 
 
-def fail_fast_commands(checks: dict, task_id: str, authoritative: bytes) -> tuple[list[tuple[list[str], int]], list[str]]:
+def fail_fast_commands(checks: dict, task_id: str,
+                       authoritative: bytes) -> tuple[list[tuple[list[str], int]], list[str]]:
     """(the quick checks `gate_runs.fail_fast` runs before the build, in order; the lines saying what) (0.14.0).
 
     The PLAN's `## Exact Commands` lines that are not whole-suite commands (`whole_suite`), with their expected exits;
