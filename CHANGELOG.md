@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+Faster gate trains. A train tests main with every member merged once, then runs each member's own plan commands and producer in the member's worktree. Those never took the train's test results, because a member's own tree is never the tree the train tested, so each member ran its package suites twice more, one member after another. Measured on a three-member train, that came to about three and a half hours a member and twelve hours in all. With one new setting, a member now takes a package's result from the train whenever nothing that differs between the two trees can change it.
+
+- **What it does.** After the shared steps pass, the gate takes the files that differ between each member's head and the train's tree: main's later commits and the other members' changes. It runs your `test_scope.parts.changed` command in the train's tree, with `{base}` set to the member's head, and every word it prints names a package whose tests may give another result. Every other package's result from the train's test step serves that member. The member's `## Exact Commands` take it when `evidence.plan_reuse_test` is on, and its producer when `evidence.producer_reuse_test` is on (`reuse_gate_test` takes it in any case), exactly as in a single-task gate.
+- **Only when it is sound.** Nothing serves a member when the test step did not run the full suite package by package (`test_scope.parts`), when a differing file is under `test_scope.full_when` (or is the kit's or the checks file), when the command fails, or when a file under `test_scope.package_paths` differs but the command names no package. This is the same trust `test_scope.mode: affected` already puts in your workspace tool to find the packages a change reaches, dependents included.
+- **Said in the record.** A row taken from a train carries `gate_step_train` with the train's id, beside `from_gate_step: test`, so a reviewer can tell. Bind, accept and merge treat it as any row taken from a gate's test step, and records written before stay valid. Each member's gate output has one `train reuse:` line saying how many results serve it and why.
+
+### Turning it on
+
+| Setting | What it turns on |
+| --- | --- |
+| `test_scope.parts.changed` | One command with `{base}` in an argument that prints the packages whose tests may change since `{base}` (for pnpm, a short script around `pnpm ls --filter '...[{base}]' --depth -1`), one or more per line. With it, train members take the train's per-package test results that no differing file can change. Needs `test_scope.parts`; pair it with `evidence.plan_reuse_test` and `evidence.producer_reuse_test`. Without it, trains run as before. |
+
+### Upgrading from 0.12.0
+
+`sh install.sh /path/to/your-repo --upgrade`. Nothing changes until you add `test_scope.parts.changed` to your checks file; check its output on a branch first (it should name a package whenever that package or one it depends on changed).
+
 ## 0.12.0
 
 A structured cost log. Until now each line of the cost log held a model name as typed, one token total and little else, so the log could not say what a task cost in money, how much went to rework, or whether an agent kept to its budget, and a resumed agent's tokens had to be worked out by hand. From this release `pk cost add` writes richer lines (schema 2), reads the numbers itself, and the report and dashboard use them. Every line written by earlier versions still reads and reports as before.
