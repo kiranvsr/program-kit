@@ -97,7 +97,7 @@ def new(root: Path, task_id: str, main: str = "main", on: str | None = None, sai
         raise KitError(problem)
     start, line = stack.base_for(root, task_id, on) if on is not None else (main, None)
     git(root, "worktree", "add", "-b", branch, "--", str(path), start)
-    problem = _merge_main_in(path, branch, main, on) if on is not None else None
+    problem = _merge_main_in(path, stack.mark(task_id, on, start), main, on) if on is not None else None
     problem = problem or ext.after_worktree_new(root, task_id, path)
     if problem:
         removed = run_argv(["git", "-C", str(root), "worktree", "remove", "--force", "--", str(path)], root)[0] == 0
@@ -110,10 +110,12 @@ def new(root: Path, task_id: str, main: str = "main", on: str | None = None, sai
     return path
 
 
-def _merge_main_in(path: Path, branch: str, main: str, on: str) -> str | None:
-    """Merge `main` into the new stacked worktree at `path`; why it does not merge, or None."""
-    code, output = run_argv(["git", "-C", str(path), "merge", "--no-ff", "-m",
-                             f"Merge {main} into {branch} (stacked on task/{on})", main], path)
+def _merge_main_in(path: Path, mark: str, main: str, on: str) -> str | None:
+    """Merge `main` into the new stacked worktree at `path`, in a commit with the subject `mark` (an empty one when
+    `task/<on>` holds all of main); why it does not merge, or None."""
+    have = run_argv(["git", "-C", str(path), "merge-base", "--is-ancestor", main, "HEAD"], path)[0] == 0
+    code, output = run_argv(["git", "-C", str(path), *(("commit", "--allow-empty") if have else ("merge", "--no-ff")),
+                             "-m", mark, "-m", f"{main} merged in", *(() if have else (main,))], path)
     if code == 0:
         return None
     names = run_argv(["git", "-C", str(path), "diff", "--name-only", "--diff-filter=U"], path)[1].split("\n")
@@ -377,7 +379,7 @@ def _optional_lines(root: Path, task_id: str, commit: str) -> list[str]:
     if stack.setting(root) is not None:
         under = stack.carried(root, task_id, commit)
         if under:
-            lines.append(f"stacked: the diff also holds the unmerged work of {', '.join(name for name, _ in under)}")
+            lines.append(f"stacked: the diff also holds the unmerged work of {', '.join(under)}")
     return lines
 
 

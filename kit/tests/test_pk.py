@@ -268,6 +268,14 @@ class PkTests(unittest.TestCase):
                                          r"unknown key extra")):
             self.assertRegex(line, pattern)
 
+    def test_doctor_validates_early_review_and_stacked_tasks(self):
+        good = "build:\n  - - go\ntest:\n  - - go\nscan:\n  - - go\n"
+        rc, out, err = self.checks_doctor(good + "early_review: 1\nstacked_tasks:\n  max_depth: 1\n")
+        self.assertEqual((rc, out), (1, ""))
+        self.assertEqual(err.splitlines(), ["error: checks.yaml: early_review must be true or false",
+                                            "error: checks.yaml: stacked_tasks.max_depth must be a whole number, "
+                                            "at least 2"])
+
     def test_doctor_requires_a_command_in_build_test_and_scan(self):
         self.git_repo()
         self.run_pk("init")  # the unfilled template lists none

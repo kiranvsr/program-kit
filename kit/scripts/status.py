@@ -716,6 +716,11 @@ def _landed(root: Path, task_id: str) -> tuple[str | None, str | None]:
     if code != 0:
         return landed, None  # no main, or no history in common: nothing was merged
     merged_in = base.strip() not in set(git(root, "rev-list", "--first-parent", PRIMARY_BRANCH).split())
+    if merged_in:
+        import stack  # late: keeps the module graph flat
+
+        # 0.15.0: a stacked task may meet main at a commit of the parent that landed
+        merged_in = stack.setting(root) is None or stack.landed_itself(root, task_id)
     holds_tip = run_argv(["git", "-C", str(root), "merge-base", "--is-ancestor", branch, PRIMARY_BRANCH], root)[0] == 0
     if merged_in or (main_done and holds_tip):
         return (f"task/{task_id} is merged into {PRIMARY_BRANCH}: it has landed, and new work is a new task "

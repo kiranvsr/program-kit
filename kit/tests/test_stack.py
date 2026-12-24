@@ -16,6 +16,7 @@ import land
 import pk
 import remote
 import stack
+import status
 import worktree
 from _slow import skip_unless_slow
 from common import KitError, write_json, write_yaml
@@ -366,6 +367,17 @@ class ChangedParentTests(StackBase):
         self.assertIn("nothing was built or tested", out)
         self.assertFalse(self.fake_log.exists())
 
+    def test_in_a_train_of_three_a_member_that_took_only_the_parents_evidence_did_not_change(self):
+        self.merge(B, f"task/{A}")
+        self.assertEqual(self.pk("worktree", "new", C, "--on", B)[0], 0)
+        self.hand_back(C)
+        self.evidence(A)
+        self.merge(B, f"task/{A}")
+        a, b = self.head(f"task/{A}"), self.head(f"task/{B}")
+        self.assertIsNone(self.problem(C, [(A, a), (B, b)]))
+        self.work(B, text="changed\n")
+        self.assertIn(f"holds an older copy of {B}", self.problem(C, [(A, a), (B, self.head(f"task/{B}"))]))
+
 
 @skip_unless_slow()
 class OwnChangesTests(StackBase):
@@ -401,22 +413,238 @@ class OwnChangesTests(StackBase):
 
 
 @skip_unless_slow()
+class ReopenTests(StackBase):
+    """A late rejection of an accepted task whose parent landed."""
+
+    def test_reopens_until_it_landed_itself(self):
+        self.hand_back(A)
+        self.evidence(A)
+        self.assertEqual(self.pk("worktree", "new", B, "--on", A)[0], 0)
+        self.hand_back(B)
+        put(self.wt(B), f"program/evidence/{B}/latest.json", "{}\n")
+        for land_parent in (lambda: None, lambda: self.land(A)):
+            land_parent()
+            write_json(self.wt(B) / f"program/status/{B}.json", status_record(B, "done"))
+            commit(self.wt(B), "done")
+            record = status.reopen(self.wt(B), B, "a late finding", role="qa", reject=True)
+            self.assertEqual(record["status"], "in_progress")
+            commit(self.wt(B), "rejected")
+        write_json(self.wt(B) / f"program/status/{B}.json", status_record(B, "done"))
+        commit(self.wt(B), "done again")
+        self.land(B)
+        with self.assertRaisesRegex(KitError, f"task/{B} is merged into main: it has landed"):
+            status.reopen(self.wt(B), B, "too late")
+        self.work(B, "more.py")
+        with self.assertRaisesRegex(KitError, f"task/{B} is merged into main: it has landed"):
+            status.reopen(self.wt(B), B, "too late")
+
+    def test_landed_early_by_hand_is_landed(self):
+        """Merged before it had a results record, under its own name."""
+        self.hand_back(B)
+        self.land(B)
+        self.work(B, "more.py")
+        write_json(self.wt(B) / f"program/status/{B}.json", status_record(B, "done"))
+        commit(self.wt(B), "done")
+        with self.assertRaisesRegex(KitError, f"task/{B} is merged into main: it has landed"):
+            status.reopen(self.wt(B), B, "too late")
+
+    def test_landed_inside_another_task_is_landed(self):
+        """The merge on main names A only; A had taken B's branch in."""
+        for number, task_id in enumerate((B, C)):
+            self.hand_back(task_id)
+            if number:
+                put(self.wt(task_id), f"program/evidence/{task_id}/latest.json", "{}\n")
+            write_json(self.wt(task_id) / f"program/status/{task_id}.json", status_record(task_id, "done"))
+            commit(self.wt(task_id), "done")
+        self.hand_back(A)
+        for task_id in (B, C):
+            self.merge(A, f"task/{task_id}")
+        self.land(A)
+        put(self.root, f"program/status/{C}.json", (self.root / f"program/status/{D}.json").read_text().replace(D, C))
+        commit(self.root, "a record put back by hand")
+        self.work(C, "more.py")
+        for task_id in (B, C):
+            with self.subTest(task_id), self.assertRaisesRegex(KitError, "it has landed"):
+                status.reopen(self.wt(task_id), task_id, "too late")
+
+
+@skip_unless_slow()
 class SharedCommitTests(StackBase):
-    """Branches that share early commits no evidence folder names: exactly one waits, the one dispatched later."""
+    """Branches that share commits main lacks and no evidence folder names. A was dispatched first."""
 
-    def test_the_task_dispatched_first_owns_them(self):
+    def early(self, task_id):
+        """A task in progress: a commit, no evidence folder yet."""
+        self.cut(task_id)
+        return self.work(task_id)
+
+    def test_what_a_merge_brought_in_is_the_other_tasks_whoever_was_dispatched_first(self):
+        self.hand_back(D)  # for the train
+        self.early(B)
+        for mine in (A, C):
+            self.hand_back(mine)
+            self.merge(mine, f"task/{B}")
+            self.assert_refused_everywhere(mine, f"carries work of {B}")
+            self.assertIsNone(self.problem(B))
+            self.work(B, f"more-{mine}.py")
+            self.assertIsNone(self.problem(B))
+
+    def test_a_merge_that_fast_forwards_or_a_cut_by_hand_lets_neither_through_unsaid(self):
+        """git keeps no trace of which branch the commits came from, so both wait and the message says what to do."""
+        self.early(B)
         self.cut(A)
-        self.work(A)
-        self.cut(B, f"task/{A}")
-        for change in (lambda: None, lambda: self.work(A, "more.py"), lambda: self.work(B)):
-            change()
-            self.assertIsNone(self.problem(A))
-            self.assertIn(f"carries work of {A}", self.problem(B))
+        self.merge(A, f"task/{B}")
+        self.assertEqual(self.head(f"task/{A}"), self.head(f"task/{B}"))
+        put(self.wt(A), f"program/evidence/{A}/report.md", "# Report\n")
+        commit(self.wt(A), "report")
+        for mine, other in ((A, B), (B, A)):
+            self.assertIn(f"task/{mine} and task/{other} hold the same commits", self.problem(mine))
+        # the step it gives when the commits are the other's: their owner reports, and the taker merges it
+        put(self.wt(B), f"program/evidence/{B}/report.md", "# Report\n")
+        commit(self.wt(B), "report")
+        self.merge(A, f"task/{B}")
+        self.assertIsNone(self.problem(B))
+        self.assertIn(f"carries work of {B}", self.problem(A))
+        self.evidence(B)
+        self.land(B)
+        self.assertIsNone(self.problem(A))
 
-    def test_the_evidence_folder_outranks_the_dispatch_order(self):
+    def test_commits_after_the_owners_report_are_judged_apart_from_those_before(self):
+        self.hand_back(A)
+        self.cut(B, f"task/{A}")
+        self.work(B)
+        self.merge(A, f"task/{B}")  # a fast-forward: A now holds B's work after its own report
+        self.assertIn(f"task/{A} and task/{B} hold the same commits", self.problem(A))
+
+    def test_taking_the_taker_back_does_not_hand_over_the_work(self):
+        """A merges B's work and reports; then B merges A. That report is not B's."""
+        for ahead in (False, True):  # B fast-forwards, or has a commit of its own by then
+            with self.subTest(ahead=ahead):
+                mine, other = (C, D) if ahead else (A, B)
+                self.early(other)
+                self.cut(mine)
+                self.work(mine, "first.py")
+                self.merge(mine, f"task/{other}")
+                self.hand_back(mine)
+                if ahead:
+                    self.work(other, "more.py")
+                self.merge(other, f"task/{mine}")
+                self.assertIsNotNone(self.problem(mine))
+                self.assertIn(f"carries work of {mine}", self.problem(other))
+
+    def test_a_branch_that_is_no_tasks_is_no_owner(self):
+        self.early(A)
+        sh(self.root, "git", "branch", f"task/{A}-backup", f"task/{A}")
+        self.assertIsNone(self.problem(A))
+
+    def test_the_evidence_folder_says_whose_they_are(self):
         self.hand_back(B)
         self.cut(A, f"task/{B}")
         self.assertIn(f"carries work of {B}", self.problem(A))
+        self.assertIsNone(self.problem(B))
+
+    def test_a_parent_with_children_is_never_held_up_by_them(self):
+        self.hand_back(A)
+        self.work(A, "late.py")  # after its report
+        for child in (B, C):
+            self.assertEqual(self.pk("worktree", "new", child, "--on", A)[0], 0)
+            self.hand_back(child)
+        self.assertIsNone(self.problem(A))
+        self.work(A, "later.py")
+        self.merge(B, f"task/{A}")
+        self.assertIsNone(self.problem(A))
+
+
+@skip_unless_slow()
+class RewrittenParentTests(StackBase):
+    """The parent's branch is rewritten after the cut: what it threw away never lands under the child."""
+
+    def setUp(self):
+        super().setUp()
+        self.cut(A)
+        self.work(A, "backdoor.py", "import os\n")
+        self.hand_back(A)
+        self.hand_back(D)
+
+    def stacked(self):
+        self.assertEqual(self.pk("worktree", "new", B, "--on", A)[0], 0)
+        self.hand_back(B)
+
+    def rewrite(self, start=None):
+        """task/A again from `start`, without backdoor.py, landed."""
+        sh(self.wt(A), "git", "reset", "-q", "--hard", start or self.base)
+        self.hand_back(A)
+        self.evidence(A)
+        self.land(A)
+
+    def assert_stuck_until_cut_again(self, task_id, *said):
+        self.assert_refused_everywhere(task_id, *said, f"cut task/{task_id} again from main")
+        self.merge(task_id)  # merging main does not take the old commits out
+        self.assertIn(f"cut task/{task_id} again from main", self.problem(task_id))
+        # the step it gives
+        mine = self.head(f"task/{task_id}^1~1")  # its work, below its report and that merge
+        report = self.head(f"task/{task_id}^1")
+        sh(self.root, "git", "worktree", "remove", "--force", str(self.wt(task_id)))
+        sh(self.root, "git", "branch", "-m", f"task/{task_id}", f"old-{task_id}")
+        self.assertEqual(self.pk("worktree", "new", task_id)[0], 0)
+        sh(self.wt(task_id), "git", "cherry-pick", mine, report)
+        self.assertIsNone(self.problem(task_id))
+        self.assertFalse((self.wt(task_id) / "backdoor.py").exists())
+
+    def test_a_stack_on_a_parent_rewritten_before_it_landed_is_refused(self):
+        self.stacked()
+        self.rewrite()
+        self.assert_stuck_until_cut_again(B, f"holds commits of {A} that are not on main")
+
+    def test_a_branch_cut_by_hand_from_it_is_refused_the_same(self):
+        self.cut(B, f"task/{A}")
+        self.work(B)
+        put(self.wt(B), f"program/evidence/{B}/report.md", "# Report\n")
+        commit(self.wt(B), "report")
+        self.rewrite()
+        self.assert_stuck_until_cut_again(B, f"holds commits of {A} that are not on main")
+
+    def test_a_rebased_or_amended_parent_is_refused(self):
+        self.stacked()
+        put(self.root, "x.txt", "x\n")
+        commit(self.root, "main moves")
+        sh(self.wt(A), "git", "rebase", "-q", "main")
+        self.evidence(A)
+        self.land(A)
+        self.assertIn(f"holds commits of {A} that are not on main", self.problem(B))
+
+    def test_a_squash_of_it_inside_another_task_is_refused_after_the_rewrite_lands(self):
+        self.cut(C)
+        sh(self.wt(C), "git", "merge", "-q", "--squash", f"task/{A}")
+        commit(self.wt(C), "a squash")
+        self.rewrite()
+        self.assertIn(f"holds commits of {A} that are not on main", self.problem(C))
+
+    def test_commits_dropped_after_the_report_are_seen_by_the_stacks_own_commit(self):
+        """No dropped commit writes A's folder here; `--on` committed which commit of A the branch stands on."""
+        report = self.head(f"task/{A}")
+        self.work(A, "late.py", "dropped later\n")
+        self.stacked()
+        sh(self.wt(A), "git", "reset", "-q", "--hard", report)
+        self.evidence(A)
+        self.land(A)
+        self.assert_refused_everywhere(B, f"holds commits of {A} that are not on main")
+
+    def test_a_parent_main_took_as_a_squash_asks_for_a_new_cut_whether_or_not_it_was_gated(self):
+        self.stacked()
+        for evidence in (False, True):
+            if evidence:
+                self.evidence(A)
+            sh(self.root, "git", "merge", "-q", "--squash", f"task/{A}")
+            commit(self.root, "A by hand")
+            self.assertIn(f"cut task/{B} again from main", self.problem(B))
+        self.assert_stuck_until_cut_again_after_squash()
+
+    def assert_stuck_until_cut_again_after_squash(self):
+        work, report = self.head(f"task/{B}~1"), self.head(f"task/{B}")
+        sh(self.root, "git", "worktree", "remove", "--force", str(self.wt(B)))
+        sh(self.root, "git", "branch", "-m", f"task/{B}", "old-b")
+        self.assertEqual(self.pk("worktree", "new", B)[0], 0)
+        sh(self.wt(B), "git", "cherry-pick", work, report)
         self.assertIsNone(self.problem(B))
 
 
@@ -433,6 +661,34 @@ class NormalBranchTests(StackBase):
         self.hand_back(C)
         self.work(C, f"program/evidence/{A}/notes.md", "a landed task's folder\n")
         self.assertIsNone(self.problem(C))
+
+    @skip_unless_slow()
+    def test_a_task_that_reverts_a_revert_or_edits_what_main_holds_of_another_passes(self):
+        put(self.root, f"program/evidence/{D}/notes.md", "notes the controller keeps for a task not landed\n")
+        commit(self.root, "notes")
+        self.hand_back(A)
+        self.evidence(A)
+        self.land(A)
+        landing = self.head("main")
+        sh(self.root, "git", "revert", "--no-edit", "-m", "1", landing)
+        self.hand_back(B)
+        self.assertFalse((self.wt(B) / f"program/evidence/{A}").exists())
+        sh(self.wt(B), "git", "revert", "--no-edit", "main")
+        self.assertTrue((self.wt(B) / f"program/evidence/{A}/latest.json").exists())
+        self.assertIsNone(self.problem(B))
+        self.hand_back(C)
+        self.work(C, f"program/evidence/{D}/notes.md", "a typo less\n")
+        self.assertIsNone(self.problem(C))
+
+    def test_one_query_finds_the_branches_that_share_a_commit(self):
+        """However many task branches wait: the rest of the check never reads the ones that share nothing."""
+        self.hand_back(A)
+        for number in range(20, 40):
+            sh(self.root, "git", "branch", f"task/P1-M01-S01-T{number}", "main")
+        self.hand_back(B)
+        with mock.patch.object(stack, "_lines", side_effect=stack._lines) as lines:
+            self.assertIsNone(self.problem(A))
+        self.assertLessEqual(lines.call_count, 2)
 
     def test_main_fast_forwarded_over_a_merge_of_main_is_no_stale_copy(self):
         """A landing by fast-forward leaves main's older commits beside its first-parent line."""
