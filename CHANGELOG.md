@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.15.0
 
 Start earlier, prove the same. A finished task spends most of its time waiting: the review starts only when the hand-back gate has ended, and a task that needs another one's code starts only when that one has merged. With long gates, both waits add hours to every task while nothing new is learned. Two new settings let that work begin sooner. The review may start at the hand-back, beside the gate, and a task may be built on another task that is handed back but not merged yet. What is proven before a merge stays the same: no task is accepted without its passing gate record, and a task started on another one merges after it. Both settings are off by default, and without them every command behaves as in 0.14.0.
 
@@ -15,13 +15,14 @@ Start earlier, prove the same. A finished task spends most of its time waiting: 
 
 - **No waiting for the merge to start.** `pk worktree new <ID> --on <TASK>` starts a task from another task's branch as soon as that one is handed back, with the latest main merged in. It refuses, and says why, when the other task is not handed back yet or when too many unmerged tasks would be stacked on each other.
 - **The order is kept for you.** The gate, `pk merge`, `pk merge check` and `pk remote gate` refuse a task started with `--on` until the one under it is on main, before any build, test or push, and name the task to land first. This is read from the branch's commits. A branch stacked or merged by hand with git is refused too, as long as git still shows whose the work is: see the known limits below.
-- **No stale copies.** When the task underneath gained a change after the new one started from it, the new one must take that change in before its gate. When the task underneath was rewritten before it merged, so that the new one still holds work that was thrown away, the new one is refused until it is cut again from main with only its own commits. The message gives the step in both cases.
+- **No stale copies.** When the task underneath gained a change after the new one started from it, the new one must take that change in before its gate, as long as the change landed with `pk merge` (see the known limits). When the task underneath was rewritten before it merged, so that the new one still holds work that was thrown away, the new one is refused until it is cut again from main with only its own commits. The message gives the step in both cases.
 - **One gate for a whole stack.** `pk gate train` accepts a stack when its tasks are named in order, so two tasks share one test run. They still merge in that order, each only after the one before it landed exactly as tested.
 
 ### Known limits
 
-- The kit sees whose work a hand-made stack carries from the other task's evidence folder, or from the other task's branch. Work taken by hand from a task that has not committed its report yet, or from a light-tier task, counts as the new task's own once that other branch is deleted or rewritten. So does code copied, cherry-picked or rebased by hand. It is then part of the new task's diff, review and gate. Use `--on` and leave the branch's history alone, and none of this applies.
-- After a fast-forward merge between two task branches, git does not say whose the shared commits are. Both tasks are refused until that is settled, and the message says how.
+- The kit sees whose work a hand-made stack carries from the other task's evidence folder, or from the other task's branch. Work taken by hand from a task that has not committed its report yet, or from a light-tier task, counts as the new task's own once that other branch is deleted or rewritten. So does code copied, cherry-picked or rebased by hand. It is then part of the new task's diff, review and gate. None of this applies when you use `--on` and leave the branch's history alone.
+- Land tasks with `pk merge`. When a later change of the task underneath is merged by hand under a message of your own, the kit does not ask the new task to take it in, with `--on` or without. The new task's gate can then pass on the older copy, and a missing change shows up only when `pk merge` tests the merged result and refuses it.
+- After a fast-forward merge between two task branches, or when a branch is cut by hand from another task's branch, git does not say whose the shared commits are. Both tasks can be refused until that is settled, the owner's included, and the message says how. If it stays, merge the owner's branch into the other one, or rename or remove the other branch.
 
 ### Turning it on
 
