@@ -174,7 +174,8 @@ class YamlTemplateTests(unittest.TestCase):
                                  {"id": "vendor-small-5", "class": "C"}],
                       "prices": {"as_of": "2026-12-01", "models": {
                           "vendor-large-5": {"input": 15, "cache_read": 1.5, "cache_write": 18.75, "output": 75},
-                          "vendor-medium-5": {"input": 3, "cache_read": 0.3, "cache_write": 3.75, "output": 15}}}}}])
+                          "vendor-medium-5": {"input": 3, "cache_read": 0.3, "cache_write": 3.75, "output": 15}}}}},
+            {"early_review": True, "stacked_tasks": {"max_depth": 3}}])  # 0.15.0: start earlier, prove the same
         import gate  # the examples are ones the checks loader accepts
         for block in checks[1:]:
             gate._parse_checks(miniyaml.loads(block), ())

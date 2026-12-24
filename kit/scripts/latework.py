@@ -11,6 +11,11 @@ implementer's `report.md`, and records directly in `results/`, `acceptance/` and
 refuse is reported where it is still cheap to fix (F-0403 in the program this came from: a side file of extra
 planted-bug verdicts was refused only at the merge, after QA had accepted). Planted bugs judged after the gate are
 recorded by `pk gate plants`, as kit records bound to the gate record, never in a file of the producer's.
+
+From 0.15.0 a project may let QA read a branch at its hand-back, while the gate runs (`early_review: true` in main's
+checks.yaml). The gate's record then lands after the review, so with the setting on `pk evidence accept` also refuses
+an accepting record until the gate's own is committed on the branch and passes and the controller has moved the task to
+review (`early_acceptance_problem`), and `pk evidence bind` holds QA to the commit its acceptance names.
 """
 from __future__ import annotations
 
@@ -19,7 +24,7 @@ from pathlib import Path
 
 import conflicts
 import store
-from common import KitError, PRIMARY_BRANCH, git
+from common import KitError, PRIMARY_BRANCH, git, main_section
 
 MAIN = PRIMARY_BRANCH
 OWN_FOLDERS = ("results/", "acceptance/", f"{store.PLANTS}/")
@@ -208,3 +213,62 @@ def early_problem(root, task_id: str, head: str, step: str) -> str | None:
         return (f"{step}: {task_id}: {', '.join(loose)} under program/evidence/{task_id}/ is not a file the kit "
                 f"writes, and pk merge refuses it after the reviewed commit {head[:12]}: {allowed(task_id)}")
     return None
+
+
+# --- early review (0.15.0) -------------------------------------------------------------
+
+def parse_early_review(value) -> bool:
+    """`early_review` of checks.yaml: true lets QA start at the hand-back, while the gate runs; absent means false."""
+    if value is None:
+        return False
+    if not isinstance(value, bool):
+        raise KitError("checks.yaml: early_review must be true or false")
+    return value
+
+
+def early_review(root) -> bool:
+    """Whether main's committed checks.yaml turns early review on."""
+    return bool(main_section(root, "early_review"))
+
+
+def early_acceptance_problem(root, task_id: str, digest: str, record: dict) -> str | None:
+    """Why an accepting record may not be appended yet when `early_review` is on, or None; None at once when it is off.
+
+    `pk evidence accept` reads the task worktree, where a gate that is still running (or failed in a later step) may
+    have left a record. So the record it binds (`digest`) must be the one committed at HEAD, it must pass the
+    hand-back gate's rules, and the task must be in review, which the controller sets once the gate's last line is OK.
+    """
+    if not early_review(root):
+        return None
+    import evidence  # late: evidence imports this module
+    import status  # late: status imports evidence
+
+    wait = "an early review ends as findings, not as an acceptance, until the gate has passed"
+    entry = store.read_pointer(root, task_id, "HEAD").get("results")
+    if entry is None or entry["digest"] != digest:
+        return (f"{task_id}: the latest results record {digest[:12]} is not committed on the branch, so no gate has "
+                f"passed on it as far as the branch says; {wait}")
+    problems = evidence.gate_problems(record, task_id, root=root)
+    if problems:
+        return f"{task_id}: the latest results record {digest[:12]} is not a passing record: {problems[0]}; {wait}"
+    state = status.read(Path(root), task_id)["status"]
+    if state not in ("review", "done"):
+        return (f"{task_id} is {state}, not in review: the controller moves it (pk status set {task_id} review) when "
+                f"the hand-back gate has passed; {wait}")
+    return None
+
+
+def review_state(root, task_id: str, commit: str) -> str:
+    """One line for a reviewer at `commit` when `early_review` is on: whether a passing gate record stands for it."""
+    import evidence  # late: evidence imports this module
+
+    try:
+        entry = store.read_pointer(root, task_id, commit).get("results")
+        record = store.load(root, entry["path"], entry["digest"], commit) if entry else None
+        if record is not None and not evidence.gate_problems(record, task_id, root=root) \
+                and source_problem(root, task_id, record["head"], commit) is None:
+            return f"the gate's record {entry['digest'][:12]} stands for this commit"
+    except KitError:
+        pass
+    return ("no passing gate record stands for this commit yet: read and report findings; do not accept, and write "
+            "nothing in the task worktree while the gate runs")

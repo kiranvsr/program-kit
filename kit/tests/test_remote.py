@@ -1697,6 +1697,29 @@ class Trains(TwoHosts):
         for task_id in (TASK, T2):
             self.assertIn(f"re-gate {task_id} alone: pk remote gate {task_id}", result.stderr)
 
+    def test_a_stacked_task_is_refused_before_any_push_and_trains_only_after_its_parent(self):
+        """0.15.0, `stacked_tasks`: decided here, where the parent's branch is."""
+        (self.wt / "program" / "evidence" / TASK).mkdir(parents=True)
+        (self.wt / "program" / "evidence" / TASK / "report.md").write_text("# Report\n")
+        commit(self.wt, "handed back")
+        sh(self.wt2, "git", "merge", "-q", "--no-edit", BRANCH)
+        checks = self.root / "program" / "checks.yaml"
+        plain, before = checks.read_text(), self.mirror_refs()
+        checks.write_text(plain + "stacked_tasks: true\n")
+        commit(self.root, "stacked tasks on")
+        place = ("--host", "PK_A", "--lane", "big")
+        for argv in ((T2, *place), (T2, *place, "--dry-run"), ("--train", T2, TASK, *place)):
+            result = self.pk("gate", *argv)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn(f"pk remote gate: refused before any push: task/{T2} carries work of {TASK}", result.stderr)
+        self.assertEqual((self.mirror_refs(), self.ssh_calls()), (before, []))
+        self.assertEqual(self.pk("gate", TASK, *place, "--dry-run").returncode, 0)
+        result = self.train()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        checks.write_text(plain)
+        commit(self.root, "stacked tasks off")
+        self.assertEqual(self.pk("gate", T2, *place, "--dry-run").returncode, 0)  # as before 0.15.0
+
     def test_main_without_trains_in_its_kit_is_refused_before_any_push(self):
         sh(self.root, "git", "rm", "-q", "kit/scripts/trains.py")
         sh(self.root, "git", "commit", "-q", "-m", "an older kit")

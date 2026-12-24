@@ -130,6 +130,7 @@ import latework
 import lock
 import outcome
 import plants as plants_module
+import stack
 import stepmarks
 import store
 from common import KitError, find_root, git, read_text
@@ -1257,6 +1258,18 @@ def _task_checks(root: Path, task_id: str, branch: str, kind: str) -> Path:
     return wt
 
 
+def _stack_checks(root: Path, task_ids: list[str]) -> None:
+    """KitError when a task carries another's unmerged work (`stack`, 0.15.0), decided here, where every task branch
+    is; the lane, which gets only main and the branches it runs, decides again by the same rules."""
+    config, before = stack.setting(root), []
+    for task_id in task_ids if config else []:
+        head = _sha(root, f"refs/heads/task/{task_id}")
+        problem = stack.problem(root, task_id, config, head, before)
+        if problem:
+            raise KitError(f"pk remote gate: refused before any push: {problem}")
+        before.append((task_id, head))
+
+
 def _sha(root: Path, ref: str) -> str:
     return git(root, "rev-parse", "--verify", f"{ref}^{{commit}}")
 
@@ -1294,6 +1307,8 @@ def _step(root: Path, settings: dict, task_id: str, branch: str, kind: str, pk_a
     """Push main and the task branch, run one pk step for the task on a lane under its lock, and copy back what the
     step wrote (for plants, then adopt it)."""
     wt = None if dry_run else _task_checks(root, task_id, branch, kind)
+    if kind == "gate":
+        _stack_checks(root, [task_id])
     problem = _local_paths_problem(pk_args, root)
     if problem:
         raise KitError(f"pk remote {kind}: {problem}")
@@ -1993,6 +2008,7 @@ def _train(root: Path, settings: dict, task_ids: list[str], pk_args: list[str], 
         gate._task_branch(task_id, branch)
     wts = {task_id: None if dry_run else _task_checks(root, task_id, branch, "gate")
            for task_id, branch in zip(task_ids, branches)}
+    _stack_checks(root, task_ids)
     problem = _local_paths_problem(pk_args, root)
     if problem:
         raise KitError(f"pk remote gate: {problem}")

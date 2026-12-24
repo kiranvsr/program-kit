@@ -1,5 +1,35 @@
 # Changelog
 
+## Unreleased
+
+Start earlier, prove the same. A finished task spends most of its time waiting: the review starts only when the hand-back gate has ended, and a task that needs another one's code starts only when that one has merged. With long gates, both waits add hours to every task while nothing new is learned. Two new settings let that work begin sooner. The review may start at the hand-back, beside the gate, and a task may be built on another task that is handed back but not merged yet. What is proven before a merge stays the same: no task is accepted without its passing gate record, and no task merges ahead of the one it is built on. Both settings are off by default, and without them every command behaves as in 0.14.0.
+
+**A review that starts at the hand-back**
+
+- **Findings hours sooner.** The reviewer reads the branch while its gate runs, so a fault shows up during the gate and not after it, and the task can go back for its fix straight away. A branch without findings is accepted soon after its gate passes.
+- **No early acceptance.** The reviewer writes the acceptance and names the commit it covers, and `pk evidence accept` takes it only when the gate's passing record is committed on the branch and the task has been moved to `review`. A record that a running or failed gate left behind uncommitted is refused.
+- **A fix goes back to the reviewer.** `pk evidence bind` holds the acceptance to the commit the reviewer named. Code changed after that, for the gate or for a finding, has to be read again before the task can be accepted, so nothing merges unread.
+- **You can see where a task stands.** `pk worktree review` prints a line saying whether a passing gate record covers the commit under review yet.
+
+**Tasks built on an unmerged task**
+
+- **No waiting for the merge to start.** `pk worktree new <ID> --on <TASK>` starts a task from another task's branch as soon as that one is handed back, with the latest main merged in. It refuses, and says why, when the other task is not handed back yet or when too many unmerged tasks would be stacked on each other.
+- **The order is kept for you.** The gate, `pk merge`, `pk merge check` and `pk remote gate` refuse a stacked task until the one under it is on main, before any build, test or push, and name the task to land first. This is read from the branch's commits, so a stack made by hand with git is refused too.
+- **No stale copies.** When the task underneath changed after the new one started from it, the new one must take that change in before its gate, so it is always tested with the code that really merged.
+- **One gate for a whole stack.** `pk gate train` accepts a stack when its tasks are named in order, so two tasks share one test run. They still merge in that order, each only after the one before it landed exactly as tested.
+
+### Turning it on
+
+| Setting | What it turns on |
+| --- | --- |
+| `early_review: true` | The review may start at the hand-back, while the gate runs, and the stricter acceptance checks above apply. Absent or `false`, the review follows the gate as before. |
+| `stacked_tasks: true` | `pk worktree new <ID> --on <TASK>`, and the refusals that keep a stack in order. Absent or `false`, there are no stacks and no new refusal. |
+| `stacked_tasks.max_depth` | How many tasks that are not on main yet a stack may hold, the new one included. 3 by default, at least 2. |
+
+### Upgrading from 0.14.0
+
+`sh install.sh /path/to/your-repo --upgrade`. Nothing changes until you add a setting to your checks file, and records written by earlier versions stay valid. Both settings are read from main. Add them after the upgrade is on main and on your gate machines, because an older version refuses a setting it does not know. When you turn on `stacked_tasks`, a branch that already holds another task's unmerged work is refused from then on until that task is on main, so land such pairs in order. A task in the light tier commits no report, so nothing can be stacked on it.
+
 ## 0.14.0
 
 Gates that fail fast. A hand-back gate runs the whole test suite before it runs a task's own checks, its plan commands and its producer. So a task with a type error, a lint error, a failing small test file or a planted-bug table its producer cannot read was refused only after the full suite had run, which in a large project can take hours each time, and a busy day can lose many hours of gate machine time this way. With one new setting, those cheap checks run before the test step and a gate stops within minutes at the first one that fails.

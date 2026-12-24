@@ -42,7 +42,7 @@ def results(head: str, main: str, passing: bool = True, deferred: bool = False) 
             "blocked_by": [], "deviations": []}
 
 
-class BindTests(unittest.TestCase):
+class BindBase(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -125,6 +125,8 @@ class BindTests(unittest.TestCase):
             self.assertIn(text, " ".join(stderr.split()))
         self.assertEqual(self.bound()["source_commit"], "")  # the file is untouched
 
+
+class BindTests(BindBase):
     def test_binds_a_record_at_the_reviewed_commit(self):
         head, digest = self.record()
         code, stdout, stderr = self.bind("--reviewed", self.reviewed)

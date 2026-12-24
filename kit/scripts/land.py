@@ -44,6 +44,7 @@ import handoff as handoff_module
 import keptlogs
 import latework
 import rulings as rulings_module
+import stack
 import status as status_module
 import store
 import tracker
@@ -521,6 +522,9 @@ def _merge(root: Path, task_id: str, inspected: str | None, round_name: str | No
     branch = f"task/{task_id}"
     sha = gate._branch_head(root, branch)
     _main_checkout(root, "pk merge", touches=_merge_writes(root, branch, task_id))
+    stacked = stack.problem(root, task_id, stack.setting(root), sha)
+    if stacked:  # 0.15.0: another task's unmerged work never lands under this one
+        raise KitError(stacked)
     meta = gate.task_meta(root, task_id)
     tier = meta["tier"] + ("+fast" if meta["fast"] else "")
     problem = rulings_module.rewritten(root) or _accepted_problem(root, task_id, sha, meta["tier"])
@@ -608,7 +612,11 @@ def merge_check(root: Path, task_id: str) -> int:
     e2e specs changed since the branch left it, so QA knows the merge check will run the e2e step; nothing runs here.
     """
     branch = f"task/{task_id}"
-    gate._branch_head(Path(root).resolve(), branch)
+    tip = gate._branch_head(Path(root).resolve(), branch)
+    stacked = stack.problem(Path(root).resolve(), task_id, stack.setting(root), tip)
+    if stacked:
+        gate._out(f"FAILED: stack {stacked}")
+        return 1
     sha, resolved, remaining = conflicts.check(Path(root).resolve(), branch)
     for line in resolved:
         gate._out(line)

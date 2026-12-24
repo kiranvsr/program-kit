@@ -80,6 +80,7 @@ import keptlogs
 import latework
 import reuse as reuse_module
 import rulings as rulings_module
+import stack
 import stale as stale_module
 import stepmarks
 import status as status_module
@@ -104,7 +105,8 @@ ALL_KEYS = CHECK_KEYS + ("parallel_steps", "guarded_files", "tiers", "drift", "e
                          "processes",  # 0.6.2, KF-60: pk sweep and pk drift's D9 only
                          "gate_runs",  # 0.8.0, KF-79: the outcome classes (timeout_patterns)
                          "cost",  # 0.8.0, KF-82: pk cost check only (check_since, expected)
-                         "test_scope")  # 0.9.0: the affected-only test step
+                         "test_scope",  # 0.9.0: the affected-only test step
+                         "early_review", "stacked_tasks")  # 0.15.0: `latework` and `stack`
 TIMED_STEPS = ("build", "compile_check", "test", "scan", "extra_gate", "plan", "e2e")  # step_timeout's steps (0.6.1)
 STEP_TIMEOUT_KEYS = ("default", *TIMED_STEPS, "scale")
 SCALE_KEYS = ("steps", "margin", "floor", "cap")
@@ -756,6 +758,8 @@ def _parse_checks(data, require: tuple[str, ...]) -> dict:
 
     checks["cost"] = cost.parse_config(data.get("cost"))
     checks["test_scope"] = _parse_test_scope(data.get("test_scope"))
+    checks["early_review"] = latework.parse_early_review(data.get("early_review"))
+    checks["stacked_tasks"] = stack.parse(data.get("stacked_tasks"))
     for key in require:
         if not checks[key]:
             raise KitError(f"checks.yaml: {key} must list at least one command")
@@ -1103,6 +1107,12 @@ def _listed(paths: list[str], shown: int = 5) -> str:
     return ", ".join(paths[:shown]) + (f" (and {len(paths) - shown} more)" if len(paths) > shown else "")
 
 
+def _own_changes(root: Path, branch: str, main: str = MAIN) -> list[str]:
+    """The paths the task branch changed since it left main (`stack.base` says from where)."""
+    ref = f"refs/heads/{branch}"
+    return _git_fields(root, "diff", "--name-only", "--no-renames", "-z", stack.base(root, main, ref), ref)
+
+
 def e2e_reasons(root: Path, branch: str, checks: dict, merge: bool) -> list[str]:
     """Why the e2e step runs for `branch`: it changes a path under `e2e.paths`; for the merge check also main's
     changes under `e2e.specs` since the branch's merge base. [] when neither (or no e2e section)."""
@@ -1110,7 +1120,7 @@ def e2e_reasons(root: Path, branch: str, checks: dict, merge: bool) -> list[str]
     if e2e is None:
         return []
     base = git(root, "merge-base", MAIN, f"refs/heads/{branch}")
-    changed = _git_fields(root, "diff", "--name-only", "--no-renames", "-z", f"{base}..refs/heads/{branch}")
+    changed = _own_changes(root, branch)
     reasons = []
     touched = sorted(path for path in changed if _under(path, e2e["paths"]))
     if touched:
@@ -1584,9 +1594,7 @@ def _guarded_changes(root: Path, task_id: str, branch: str, main: str, guarded: 
     """
     entries = [_norm_guard(entry) for entry in guarded] + list(EXT_GUARDED) + list(ALWAYS_GUARDED)
     main = _branch_ref(main)
-    base = git(root, "merge-base", main, f"refs/heads/{branch}")
-    changed = sorted(_git_fields(root, "diff", "--name-only", "--no-renames", "-z",
-                                 f"{base}..refs/heads/{branch}"))
+    changed = sorted(_own_changes(root, branch, main))
 
     def guard(path: str) -> str | None:
         return guard_entry(path, entries)
@@ -1713,8 +1721,7 @@ def _tier_step(root: Path, task_id: str, branch: str, checks: dict, meta: dict) 
         _out(f"FAILED: tier {task_id} is on the fast path by {ruling or 'no ruling'}, "
              f"which is not a ruling in program/rulings.md on {MAIN}")
         return False
-    base = git(root, "merge-base", MAIN, f"refs/heads/{branch}")
-    changed = sorted(_git_fields(root, "diff", "--name-only", "--no-renames", "-z", f"{base}..refs/heads/{branch}"))
+    changed = sorted(_own_changes(root, branch))
     full = [path for path in changed if _under(path, (*BUILTIN_FULL, *tiers["full_paths"]))]
     if full:
         _out(f"FAILED: tier {task_id} is {tier} but changes full-tier paths: {', '.join(full)} "
@@ -2405,6 +2412,17 @@ def _late_and_evidence(checks: dict, task_id: str, wt: Path, authoritative: byte
     return 0 if _stale_step(wt) else 1
 
 
+def _stack_ok(root: Path, task_id: str, checks: dict, sha: str, before=()) -> bool:
+    """Whether the task carries no other task's unmerged work (`stack`, 0.15.0; always True while `stacked_tasks` is
+    off). Prints `FAILED: stack ...` and returns False otherwise. `before`: the members before it in its train."""
+    global _REFUSED_AT
+    problem = stack.problem(root, task_id, checks["stacked_tasks"], sha, before)
+    if problem:
+        _REFUSED_AT = "stack"
+        _out(f"FAILED: stack {problem}")
+    return problem is None
+
+
 def _ext_ready(root: Path, what: str) -> bool:
     """Whether the gate may run as far as the extensions go (0.7.0): PK_EXT_FROM is unset and every declared module
     loaded from main. Prints `FAILED: ext ...` and returns False otherwise."""
@@ -2431,9 +2449,7 @@ def ext_check_step(root: Path, checks: dict, branch: str, tree: Path) -> bool:
     """
     if not (Path(tree) / ext.DECLARATION).is_file():
         return True
-    base = git(root, "merge-base", MAIN_REF, f"refs/heads/{branch}")
-    changed = [path for path in _git_fields(root, "diff", "--name-only", "--no-renames", "-z",
-                                            f"{base}..refs/heads/{branch}") if _under(path, ext.PATHS)]
+    changed = [path for path in _own_changes(root, branch, MAIN_REF) if _under(path, ext.PATHS)]
     said = (f"the branch changes {_listed(changed)}" if changed
             else "the branch changes no extension file (code they import may have changed)")
     pk_script = Path(__file__).resolve().parent / "pk.py"
@@ -2578,6 +2594,8 @@ def _handback(root: Path, task_id: str, branch: str, worktree, no_reuse: bool, n
     wt = _task_worktree(root, task_id, branch, worktree)
     checks = load_checks_at(root, MAIN, require=("build", "test", "scan"))
     _PATTERNS = checks["gate_runs"]["timeout_patterns"]
+    if not _stack_ok(root, task_id, checks, sha):
+        return 1
     guarded = _guarded_changes(root, task_id, branch, MAIN, checks["guarded_files"])
     if guarded:
         _REFUSED_AT = "guarded_files"
@@ -2816,6 +2834,8 @@ def _merge_check(root: Path, branch: str, inspected: str | None, suite: bool) ->
     sha = _branch_head(root, branch)
     checks = load_checks_at(root, MAIN, require=("build", "test", "scan"))
     _PATTERNS = checks["gate_runs"]["timeout_patterns"]
+    if not _stack_ok(root, task_id, checks, sha):
+        return 1
     guarded = _guarded_changes(root, task_id, branch, MAIN, checks["guarded_files"])
     if guarded:
         _REFUSED_AT = "guarded_files"
@@ -2977,6 +2997,8 @@ def _train(root: Path, task_ids: list[str], no_reuse: bool, state: dict) -> int:
         sha = _branch_head(root, branch)
         wt = _task_worktree(root, task_id, branch, None, command="pk gate train")
         _out(f"train: member {len(members) + 1} of {len(task_ids)}: {task_id} at {sha}")
+        if not _stack_ok(root, task_id, checks, sha, [(m["id"], m["sha"]) for m in members]):
+            return _refused(task_ids)
         guarded = _guarded_changes(root, task_id, branch, MAIN, checks["guarded_files"])
         if guarded:
             _REFUSED_AT = "guarded_files"

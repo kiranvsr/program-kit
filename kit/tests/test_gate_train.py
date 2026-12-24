@@ -202,6 +202,60 @@ class TrainTests(LandBase):
         lines = land.merge(self.root, T2)
         self.assertTrue(any(line.startswith(f"merged: task/{T2}") for line in lines), lines)
 
+    def stack_on(self):
+        """`stacked_tasks` on, and T2 rebuilt on TASK's handed-back branch with `pk worktree new --on`."""
+        self.write_checks(tiers=FULL_PATHS, test=[["counted-test"]], stacked_tasks=True)
+        commit(self.root, "stacked tasks on")
+        put(self.wt, f"program/evidence/{TASK}/report.md", "# Report\n")
+        self.sha = commit(self.wt, "handed back")
+        sh(self.root, "git", "worktree", "remove", "--force", str(self.wt2))
+        sh(self.root, "git", "branch", "-D", f"task/{T2}")
+        code, out, err = self.pk("worktree", "new", T2, "--on", TASK)
+        self.assertEqual(code, 0, out + err)
+        put(self.wt2, "second.py", "VALUE = 2\n")
+        put(self.wt2, f"program/evidence/{T2}/produce.py", PRODUCE.replace(TASK, T2))
+        self.sha2 = commit(self.wt2, "T2 work")
+
+    def test_a_stack_trains_in_order_and_lands_in_order(self):
+        """0.15.0: the one way a stacked task is gated before its parent is on main."""
+        self.stack_on()
+        rc, out = run_quiet(gate.handback, self.root, T2, f"task/{T2}")
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"FAILED: stack task/{T2} carries work of {TASK}", out)
+        self.assertEqual(self.counted(), [])
+        rc, out = self.train()
+        self.assertEqual(rc, 0, out)
+        self.commit_evidence()
+        self.qa_accepts(self.wt2, T2)
+        self.qa_accepts(self.wt, TASK)
+        code, said, _ = self.pk("merge", "check", T2)
+        self.assertEqual(code, 1, said)
+        self.assertIn(f"land {TASK} first", said)
+        with self.assertRaisesRegex(KitError, f"carries work of {TASK} that is not on main"):
+            land.merge(self.root, T2)
+        land.merge(self.root, TASK)
+        self.assertEqual(self.pk("merge", "check", T2)[0], 0)
+        lines = land.merge(self.root, T2)
+        self.assertTrue(any(line.startswith(f"merged: task/{T2}") for line in lines), lines)
+
+    def test_a_stacked_member_is_refused_when_its_parent_changed_after_the_train(self):
+        self.stack_on()
+        self.assertEqual(self.train()[0], 0)
+        self.commit_evidence()
+        self.qa_accepts(self.wt2, T2)
+        put(self.wt, "calc.py", (self.wt / "calc.py").read_text() + "\n\ndef div(a, b):\n    return a / b\n")
+        commit(self.wt, "fix after the train")
+        self.assertEqual(run_quiet(gate.handback, self.root, TASK, f"task/{TASK}")[0], 0)
+        commit(self.wt, "evidence alone")
+        self.qa_accepts(self.wt, TASK)
+        land.merge(self.root, TASK)
+        with self.assertRaisesRegex(KitError, f"holds an older copy of {TASK}"):
+            land.merge(self.root, T2)
+        sh(self.wt2, "git", "merge", "-q", "--no-edit", "main")
+        with self.assertRaisesRegex(KitError, f"{TASK} was tested at"):  # the train's own rule: gate it again
+            land.merge(self.root, T2)
+        self.assertEqual(run_quiet(gate.handback, self.root, T2, f"task/{T2}")[0], 0)
+
     def test_a_member_merged_at_another_head_breaks_the_order(self):
         rc, out = self.train()
         self.assertEqual(rc, 0, out)

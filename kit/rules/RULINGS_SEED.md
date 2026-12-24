@@ -8,7 +8,7 @@ Your own program records its rulings in `program/rulings.md` with `pk rulings ad
 
 ## K1. Merge queue: QA only on evidence that reflects current main, merge right after acceptance
 
-*Superseded in part by K36: QA may run on several branches at once; merges still go one at a time.*
+*Superseded in part by K36: QA may run on several branches at once; merges still go one at a time. A project that sets `early_review` in `checks.yaml` starts QA at the hand-back instead: controller rule C1.*
 
 **Rule.** QA starts once the branch's evidence reflects current main. Once QA accepts, the controller merges that branch next. No other code merge to main happens between the start of QA and that merge. Accepted branches merge one at a time, in acceptance order. Documentation-only hand-off commits are fine.
 

@@ -251,3 +251,13 @@ tiers:
 #           cache_read: 0.3
 #           cache_write: 3.75
 #           output: 15
+# Optional (0.15.0), two ways to start earlier and prove the same; absent or false, nothing changes. early_review lets
+# QA read a branch from its hand-back, while the gate runs; `pk evidence accept` then takes no acceptance until the
+# gate's passing record is committed on the branch and the task is in review, and `pk evidence bind` holds QA to the
+# commit its acceptance names. stacked_tasks lets `pk worktree new <ID> --on <TASK>` cut a task from another's
+# handed-back, unmerged branch; the gate, pk merge and pk merge check then refuse a branch that carries another task's
+# unmerged work, however it was cut. max_depth (default 3) counts a stack's tasks that are not on main. For example:
+#
+#   early_review: true
+#   stacked_tasks:
+#     max_depth: 3

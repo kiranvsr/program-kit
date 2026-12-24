@@ -2296,6 +2296,9 @@ def accept(root, task_id: str, data) -> dict:
     if data["decision"] == "accepted_development":
         import latework  # late: keeps the module graph flat
 
+        problem = latework.early_acceptance_problem(root, task_id, entry["digest"], record)
+        if problem:
+            raise KitError(problem)
         problem, notes = development_problem(
             root, task_id, entry, record, git(root, "rev-parse", "HEAD"),
             lambda: latework.early_problem(root, task_id, str(record.get("head")), "pk evidence accept"))
@@ -2362,7 +2365,8 @@ def bind(root, task_id: str, data: dict, branch: str | None = None, reviewed: st
     applies them) and `development_problem`, accept's own rule, holds at the branch tip. The work QA reviewed
     (`reviewed`, by default the acceptance's own `source_commit`) must stand for both the record's head and the
     branch tip by `latework.source_problem`: a clean merge of main, the task's status and evidence files pass; a fix
-    commit or a merge resolved by hand does not.
+    commit or a merge resolved by hand does not. With `early_review` on (0.15.0) the acceptance itself must name the
+    commit QA read, and that commit must stand for both as well: `reviewed` cannot replace it.
     """
     import latework  # late: keeps the module graph flat
 
@@ -2377,7 +2381,13 @@ def bind(root, task_id: str, data: dict, branch: str | None = None, reviewed: st
     given = reviewed if reviewed is not None else data.get("source_commit")
     if not given:
         raise KitError("name the commit QA reviewed with --reviewed <sha> (the acceptance's source_commit is empty)")
-    reviewed = _commit(root, given, "--reviewed" if reviewed is not None else "source_commit")
+    commits = [_commit(root, given, "--reviewed" if reviewed is not None else "source_commit")]
+    if latework.early_review(root):
+        if not data.get("source_commit"):
+            raise KitError(f"{task_id}: with early_review on, QA writes the commit it read in the acceptance's "
+                           "source_commit; it is empty")
+        named = _commit(root, data["source_commit"], "source_commit")
+        commits += [named] if named not in commits else []
     entry, record = latest_results(root, task_id, tip)
     label = f"{entry['path']} on {branch}"
     problems = gate_problems(record, task_id, root=root)
@@ -2393,16 +2403,17 @@ def bind(root, task_id: str, data: dict, branch: str | None = None, reviewed: st
         raise KitError(f"{task_id}: the head {head} of {label} is not an ancestor of {branch} ({tip})")
 
     def late() -> str | None:
-        found, seen = [], set()
-        for name, rev in (("the record's head", head), ("the branch tip", tip)):
-            problem = latework.source_problem(root, task_id, reviewed, rev)
-            if problem and problem not in seen:
-                seen.add(problem)
-                found.append(f"to {name} {rev[:12]}: {problem}")
-        if not found:
-            return None
-        return (f"{task_id}: the reviewed commit {reviewed[:12]} does not stand for the latest results record "
-                f"{entry['digest'][:12]}: work after it needs QA's review first ({'; '.join(found)})")
+        for read in commits:
+            found, seen = [], set()
+            for name, rev in (("the record's head", head), ("the branch tip", tip)):
+                problem = latework.source_problem(root, task_id, read, rev)
+                if problem and problem not in seen:
+                    seen.add(problem)
+                    found.append(f"to {name} {rev[:12]}: {problem}")
+            if found:
+                return (f"{task_id}: the reviewed commit {read[:12]} does not stand for the latest results record "
+                        f"{entry['digest'][:12]}: work after it needs QA's review first ({'; '.join(found)})")
+        return None
 
     problem, notes = development_problem(root, task_id, entry, record, tip, late, tip)
     if problem:

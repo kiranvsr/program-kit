@@ -219,6 +219,27 @@ def ensure_gitignore(root: Path) -> list[str]:
     return missing
 
 
+def main_section(root, key: str):
+    """The parsed section `key` of `program/checks.yaml` as committed on the primary branch, or None when main has no
+    such line (0.15.0: `early_review` and `stacked_tasks`, read by commands that otherwise never read checks.yaml).
+
+    Only a file that sets the key is parsed, so one that does not is never a new reason to refuse; one that does and
+    is wrong is a KitError, never taken for off."""
+    import re
+
+    ref = f"refs/heads/{PRIMARY_BRANCH}"
+    try:
+        proc = subprocess.run(["git", "-C", str(root), "show", f"{ref}:program/checks.yaml"], capture_output=True)
+    except OSError as exc:
+        raise KitError(f"cannot run git: {exc.strerror or exc}") from exc
+    if proc.returncode != 0 or not re.search(rf"""(?m)^\ufeff?[ \t]*["']?{re.escape(key)}["']?\s*:""",
+                                             proc.stdout.decode("utf-8", "replace")):
+        return None
+    import gate  # late: gate imports this module
+
+    return gate.load_checks_at(root, ref)[key]
+
+
 def primary_branch_problem(root: Path, main: str = PRIMARY_BRANCH, need_commit: bool = False) -> str | None:
     """Why `main` cannot serve as the primary branch of the repository at `root`, or None when it can.
 

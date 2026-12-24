@@ -2,7 +2,8 @@
 """Task worktrees: one git worktree and branch per task (standard library only).
 
 `new` creates `<root>/.worktrees/<id lowercased>` on branch `task/<ID>` from the main branch;
-`list_all` reports every worktree git knows, with its dirty state.
+`list_all` reports every worktree git knows, with its dirty state. `new --on <A>` (0.15.0, only with `stacked_tasks`
+in main's checks.yaml) cuts the branch from task A's handed-back, unmerged branch and merges main into it (`stack`).
 
 `review` gives a reviewer its own detached worktree, `<root>/.worktrees/<id lowercased>-review`, at the commit
 under review, and writes two files beside it: the diff to review (`<id lowercased>-review.diff`, with the
@@ -39,7 +40,9 @@ import subprocess
 
 import conflicts
 import ext
+import latework
 import register as register_module
+import stack
 from common import KitError, PRIMARY_BRANCH, find_root, git, primary_branch_problem, run_argv
 
 _PROJECT = re.compile(r"[a-z0-9][a-z0-9_-]{2,}\Z")
@@ -58,8 +61,11 @@ def _resolves(root: Path, ref: str) -> bool:
     return True
 
 
-def new(root: Path, task_id: str, main: str = "main") -> Path:
+def new(root: Path, task_id: str, main: str = "main", on: str | None = None, said: list | None = None) -> Path:
     """Create the worktree and branch for `task_id` and return the worktree path.
+
+    `on` (0.15.0) names the task to stack it on: `stack.base_for` refuses or gives the commit to cut from, and `main`
+    is merged in (it holds the task's definition); a conflict there removes what was made. `said` takes its line.
 
     Refuses (KitError, nothing created) for a task ID that is not P<n>-M<nn>-S<nn>-T<nn>,
     when the directory exists, when branch `task/<ID>` exists, when `main` does not
@@ -89,15 +95,33 @@ def new(root: Path, task_id: str, main: str = "main") -> Path:
     problem = ext.load_problem(root, f"pk worktree new {task_id}")
     if problem:
         raise KitError(problem)
-    git(root, "worktree", "add", "-b", branch, "--", str(path), main)
-    problem = ext.after_worktree_new(root, task_id, path)
+    start, line = stack.base_for(root, task_id, on) if on is not None else (main, None)
+    git(root, "worktree", "add", "-b", branch, "--", str(path), start)
+    problem = _merge_main_in(path, branch, main, on) if on is not None else None
+    problem = problem or ext.after_worktree_new(root, task_id, path)
     if problem:
         removed = run_argv(["git", "-C", str(root), "worktree", "remove", "--force", "--", str(path)], root)[0] == 0
         removed = run_argv(["git", "-C", str(root), "branch", "-D", "--", branch], root)[0] == 0 and removed
         raise KitError(f"pk worktree new {task_id}: {problem}; "
                        + (f"the worktree {path} and branch {branch} it made are removed" if removed else
                           f"removing the worktree {path} and branch {branch} it made failed: remove them by hand"))
+    if said is not None and line:
+        said.append(line)
     return path
+
+
+def _merge_main_in(path: Path, branch: str, main: str, on: str) -> str | None:
+    """Merge `main` into the new stacked worktree at `path`; why it does not merge, or None."""
+    code, output = run_argv(["git", "-C", str(path), "merge", "--no-ff", "-m",
+                             f"Merge {main} into {branch} (stacked on task/{on})", main], path)
+    if code == 0:
+        return None
+    names = run_argv(["git", "-C", str(path), "diff", "--name-only", "--diff-filter=U"], path)[1].split("\n")
+    names = ", ".join(name for name in names if name)
+    run_argv(["git", "-C", str(path), "merge", "--abort"], path)
+    if names:
+        return f"{main} does not merge into task/{on} (conflicts in {names}): merge {main} into task/{on} first"
+    return f"merging {main} failed: {(output.strip().splitlines() or [f'exit {code}'])[-1]}"
 
 
 def _entries(listing: str) -> list[dict[str, str]]:
@@ -181,13 +205,13 @@ def review(root: Path, task_id: str, commit: str | None = None, excludes=()) -> 
     for item in excludes:
         if not item or item.startswith(("-", ":", "/")) or ".." in Path(item).parts:
             raise KitError(f"not a usable path to exclude: {item!r}")
-    base = git(root, "merge-base", PRIMARY_BRANCH, sha)
+    base = stack.base(root, PRIMARY_BRANCH, sha)
     left_out = list(dict.fromkeys((*DIFF_EXCLUDES, *excludes)))
     spec = [f":(exclude){item}" for item in left_out]
     try:
-        text = subprocess.run(["git", "-C", str(root), "diff", f"{base}..{sha}", "--", ".", *spec],
+        text = subprocess.run(["git", "-C", str(root), "diff", base, sha, "--", ".", *spec],
                               capture_output=True, check=True).stdout
-        whole = subprocess.run(["git", "-C", str(root), "diff", "--stat=200", f"{base}..{sha}"],
+        whole = subprocess.run(["git", "-C", str(root), "diff", "--stat=200", base, sha],
                                capture_output=True, check=True).stdout
     except (OSError, subprocess.CalledProcessError) as exc:
         raise KitError(f"cannot write the review diff: {exc}") from exc
@@ -345,6 +369,18 @@ def _merge_line(root: Path, task_id: str) -> str:
     return f"merge with {PRIMARY_BRANCH}: no conflicts at {sha[:12]}{said}"
 
 
+def _optional_lines(root: Path, task_id: str, commit: str) -> list[str]:
+    """What `early_review` and `stacked_tasks` (0.15.0) say of the review at `commit`; [] while both are off."""
+    lines = []
+    if latework.early_review(root):
+        lines.append(f"early review: {latework.review_state(root, task_id, commit)}")
+    if stack.setting(root) is not None:
+        under = stack.carried(root, task_id, commit)
+        if under:
+            lines.append(f"stacked: the diff also holds the unmerged work of {', '.join(name for name, _ in under)}")
+    return lines
+
+
 # --- command -----------------------------------------------------------------
 
 def cmd_worktree(args: argparse.Namespace) -> int:
@@ -353,12 +389,15 @@ def cmd_worktree(args: argparse.Namespace) -> int:
         raise KitError("worktree needs an action: new, list, review or finish")
     root = find_root()
     if action == "new":
-        output = str(new(root, args.task_id))
+        said: list = []
+        output = "\n".join([str(new(root, args.task_id, on=args.on, said=said)), *said])
     elif action == "review":
         made = review(root, args.task_id, commit=args.commit, excludes=args.exclude)
         output = (f"{made['path']}{' (moved to the new commit)' if made['moved'] else ''}\ndiff: {made['diff']}\n"
                   f"commit: {made['commit']}\nleft out of the diff: {', '.join(made['left_out'])}\n"
-                  f"stat of every path: {made['stat']}\n{_merge_line(root, args.task_id)}")
+                  f"stat of every path: {made['stat']}\n"
+                  + "".join(line + "\n" for line in _optional_lines(root, args.task_id, made["commit"]))
+                  + _merge_line(root, args.task_id))
     elif action == "finish":
         output = "\n".join(finish(root, args.task_id, symlinks=args.symlink, compose_project=args.compose_project,
                                   tool=args.container_tool, keep_branch=args.keep_branch,
@@ -378,6 +417,8 @@ def _configure(parser: argparse.ArgumentParser) -> None:
     actions = parser.add_subparsers(dest="worktree_action", metavar="action", parser_class=type(parser))
     maker = actions.add_parser("new", help="create .worktrees/<id> on branch task/<ID> from main")
     maker.add_argument("task_id", metavar="ID", help="task ID, P<n>-M<nn>-S<nn>-T<nn>")
+    maker.add_argument("--on", metavar="TASK", help="stack it on this task's handed-back, unmerged branch (needs "
+                                                    "stacked_tasks in main's checks.yaml); it lands after that task")
     actions.add_parser("list", help="list worktrees with branch, head and dirty state")
     reviewer = actions.add_parser("review", help="a detached worktree at the reviewed commit, and the diff file; "
                                                  "run again, it moves to the new commit for a re-review")
