@@ -2,41 +2,42 @@
 
 ## 0.16.0
 
-Take over from any session. An agent tool keeps a controller's agents inside the session that started them. When that session crashes, reaches a usage limit or loses its sign-in, the next one cannot reach those agents and does not know how far they got. The kit now keeps that knowledge outside the session, so a new session, another account or another tool can pick up the work with little lost. A program that does not use the new commands works as before.
+Take over from any session. An agent tool keeps a controller's agents inside the session that started them. When that session crashes, reaches a usage limit or loses its sign-in, the next one cannot reach those agents and does not know how far they got, so work is repeated or two agents end up in the same files. The kit now keeps that knowledge outside the session: which agents are running, what each has finished and what comes next, and who controls the program. A new session, another account or another tool can go on from there. Nothing is refused until somebody takes control with the new command, and a program that does not use it works as in 0.15.0.
 
-**New**
+**One controller at a time**
 
-- **One controller at a time.** `pk takeover` makes your session the controller. From then on `pk` refuses commands that change the program's state, such as a merge or a status change, from any other session, and says who is in control. A controller that has been replaced is told to stop. Reviews, gates and the agents' own commands are never refused.
-- **A report of what was left behind.** `pk takeover` lists the agents that were working, with their last checkpoint and the state of their worktree; the commands still running on the machine; tasks and worktrees with work in them that no agent is listed for; and the notes that no longer agree with the program. For each agent it says whether to resume or replace it, with the command.
-- **Agents that outlive their session.** `pk agent start` lists an agent with its task, worktree and dispatch text, and prints the lines that ask it for checkpoints: what is done, what is next, what did not work. `pk agent show` prints everything a replacement needs. `--replaces` hands over the worktree and the dispatch text, and tells the old agent to stop if it is still alive.
+- **Taking control.** `pk takeover` makes your session the controller. From then on `pk` refuses the commands that change the program's state, such as a merge or a status change, from any other session, and says who is in control. Gates, reviews and the agents' own commands are never refused.
+- **A deliberate step.** Control never moves by itself, because a controller waiting for a long gate looks the same as one that has died. `pk takeover --from <holder>` names the controller you replace, and that one is told to stop if it comes back.
+- **You see what was left behind.** `pk takeover` lists the agents that were working, with their last checkpoint and the state of their worktree, the commands still running on the machine, and the tasks and worktrees with work in them that no agent is listed for. For each agent it says whether to resume or replace it, with the command.
+- **Out-of-date notes are named.** The same report points out a Now line that is empty or names only finished tasks, a stale hand-off, progress documents that are behind, and a wrong next follow-up number. `pk progress` now keeps a `next follow-up F-<n>` phrase in those documents current, as it already did for the latest ruling. Dated history lines keep what they said.
+- **No reminders for the wrong session.** The stop hook no longer asks a session that is not in control to update the progress documents.
+
+**Agents that outlive their session**
+
+- **A list outside the session.** `pk agent start` lists an agent with its task, its worktree and a copy of its dispatch text, where every session on the machine can read it. `pk merge` closes the entries of the task it lands.
+- **Checkpoints.** The same command prints the lines to add to the dispatch, which ask the agent to note what is done, what is next and what did not work. Each checkpoint also records the commit and the uncommitted files at that moment.
+- **A replacement starts where the last one stopped.** `pk agent show` prints everything a new agent needs. `pk agent start` with `--replaces` hands over the worktree and the dispatch text, and tells the old agent to stop at its next checkpoint if it is still alive.
 - **No two agents in one worktree.** Listing a second agent in a worktree that is in use is refused.
-
-**Improved**
-
-- `pk progress` keeps a `next follow-up F-<n>` phrase in your progress documents up to date, as it already did for the latest ruling. Dated history lines keep what they said.
-- `pk merge` closes the list entries of the agents whose task it lands.
-- The stop hook no longer asks a session that is not in control to update the progress documents.
 
 ### Known limits
 
-- The list and the control claim are kept on one machine and are not pushed.
-- An agent is only as easy to replace as its last checkpoint. The kit asks for checkpoints and shows when one is old, but it cannot make an agent write them. An agent that may write only inside its own worktree cannot write any; the controller can do it for it.
+- The list and the claim of control are kept on one machine and are not pushed.
+- A replacement knows only what the last checkpoint and the files say. The kit asks for checkpoints and shows how old the last one is, but it cannot make an agent write them. An agent that may write only inside its own worktree cannot write any; the controller can do it for it.
 - The kit does not start, message or stop agents. Make sure the earlier controller and its agents have stopped before you take over.
 - Changes made with git or an editor, and not with `pk`, are not refused.
 
 ### Turning it on
 
-| Command or setting | What it does |
+| Setting | What it turns on |
 | --- | --- |
-| `pk takeover` | Claims control and prints the report. Until somebody runs it, nothing is refused. |
-| `pk takeover --from <holder>` | Takes control from a controller that has stopped. |
-| `pk takeover --show` | Prints the report and claims nothing. |
-| `pk takeover --release` | Gives control up, for a planned change of session. |
-| `PK_CONTROLLER=<name>` | Names the controller when your agent tool gives its sessions no id. Set it for every `pk` command, and pass the same name to `pk takeover --as`. |
+| `pk takeover` | Your session is the controller, and state changes from any other are refused. Until somebody runs it, there is no controller and no new refusal. `--show` prints the report alone. |
+| `pk takeover --from <holder>` | The same when another controller holds control and has stopped. |
+| `pk takeover --release` | Control is given up, for a planned change of session. |
+| `PK_CONTROLLER=<name>` | Names the controller when your agent tool gives its sessions no id. Set it for every `pk` command, and give the same name to `pk takeover --as`. |
 
 ### Upgrading from 0.15.0
 
-`sh install.sh /path/to/your-repo --upgrade`. Nothing in your program has to change. Run `pk takeover` in your controller session when you want one controller enforced, and list agents with `pk agent start` from your next dispatch on; agents that are already running can be listed too. Scripts and scheduled jobs that change the program's state need the same session or `PK_CONTROLLER` once control is claimed.
+`sh install.sh /path/to/your-repo --upgrade`. Nothing changes until you run `pk takeover`, and nothing in your program has to change. List agents with `pk agent start` from your next dispatch on; agents that are already running can be listed too. Once control is claimed, scripts and scheduled jobs that change the program's state must run in the controller's session or with its `PK_CONTROLLER`.
 
 ## 0.15.0
 
