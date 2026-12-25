@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.16.0
+
+Take over from any session. An agent tool keeps a controller's agents inside the session that started them. When that session crashes, reaches a usage limit or loses its sign-in, the next one cannot reach those agents and does not know how far they got. The kit now keeps that knowledge outside the session, so a new session, another account or another tool can pick up the work with little lost. A program that does not use the new commands works as before.
+
+**New**
+
+- **One controller at a time.** `pk takeover` makes your session the controller. From then on `pk` refuses commands that change the program's state, such as a merge or a status change, from any other session, and says who is in control. A controller that has been replaced is told to stop. Reviews, gates and the agents' own commands are never refused.
+- **A report of what was left behind.** `pk takeover` lists the agents that were working, with their last checkpoint and the state of their worktree; the commands still running on the machine; tasks and worktrees with work in them that no agent is listed for; and the notes that no longer agree with the program. For each agent it says whether to resume or replace it, with the command.
+- **Agents that outlive their session.** `pk agent start` lists an agent with its task, worktree and dispatch text, and prints the lines that ask it for checkpoints: what is done, what is next, what did not work. `pk agent show` prints everything a replacement needs. `--replaces` hands over the worktree and the dispatch text, and tells the old agent to stop if it is still alive.
+- **No two agents in one worktree.** Listing a second agent in a worktree that is in use is refused.
+
+**Improved**
+
+- `pk progress` keeps a `next follow-up F-<n>` phrase in your progress documents up to date, as it already did for the latest ruling. Dated history lines keep what they said.
+- `pk merge` closes the list entries of the agents whose task it lands.
+- The stop hook no longer asks a session that is not in control to update the progress documents.
+
+### Known limits
+
+- The list and the control claim are kept on one machine and are not pushed.
+- An agent is only as easy to replace as its last checkpoint. The kit asks for checkpoints and shows when one is old, but it cannot make an agent write them. An agent that may write only inside its own worktree cannot write any; the controller can do it for it.
+- The kit does not start, message or stop agents. Make sure the earlier controller and its agents have stopped before you take over.
+- Changes made with git or an editor, and not with `pk`, are not refused.
+
+### Turning it on
+
+| Command or setting | What it does |
+| --- | --- |
+| `pk takeover` | Claims control and prints the report. Until somebody runs it, nothing is refused. |
+| `pk takeover --from <holder>` | Takes control from a controller that has stopped. |
+| `pk takeover --show` | Prints the report and claims nothing. |
+| `pk takeover --release` | Gives control up, for a planned change of session. |
+| `PK_CONTROLLER=<name>` | Names the controller when your agent tool gives its sessions no id. Set it for every `pk` command, and pass the same name to `pk takeover --as`. |
+
+### Upgrading from 0.15.0
+
+`sh install.sh /path/to/your-repo --upgrade`. Nothing in your program has to change. Run `pk takeover` in your controller session when you want one controller enforced, and list agents with `pk agent start` from your next dispatch on; agents that are already running can be listed too. Scripts and scheduled jobs that change the program's state need the same session or `PK_CONTROLLER` once control is claimed.
+
 ## 0.15.0
 
 Start earlier, prove the same. A finished task spends most of its time waiting: the review starts only when the hand-back gate has ended, and a task that needs another one's code starts only when that one has merged. With long gates, both waits add hours to every task while nothing new is learned. Two new settings let that work begin sooner. The review may start at the hand-back, beside the gate, and a task may be built on another task that is handed back but not merged yet. What is proven before a merge stays the same: no task is accepted without its passing gate record, and a task started on another one merges after it. Both settings are off by default, and without them every command behaves as in 0.14.0.

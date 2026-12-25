@@ -33,6 +33,7 @@ _CC = "cl" + "aude"  # the one adapter so far: that harness's CLI, its Stop hook
 ADAPTERS = (_CC,)
 SETTINGS = {_CC: Path("." + _CC) / "settings.local.json"}
 PROJECT_ENV = {_CC: _CC.upper() + "_PROJECT_DIR"}  # the harness sets it, for hook commands, to the project root
+SESSION_ENV = {_CC: _CC.upper() + "_CODE_SESSION_ID"}  # the harness sets it, for every command, to the session's id
 HOOK_TIMEOUT = 60  # seconds the harness waits for the command
 SIGNATURE = "drift --hook "
 
@@ -99,6 +100,7 @@ def stop_check(adapter: str) -> int:
     Standard output carries nothing but that answer. A problem (no program, a checks.yaml that does not read)
     is one line on standard error and exit 1, which the harness shows without blocking the stop.
     """
+    import control
     import drift
     import progress
 
@@ -110,6 +112,9 @@ def stop_check(adapter: str) -> int:
         return 0
     try:
         root = _root(adapter)
+        session = payload.get("session_id")
+        if control.someone_else(root, session if isinstance(session, str) else ""):
+            return 0  # 0.16.0: the progress docs are the controller's, and this session is not it
         cfg = progress.config(root)
         docs = progress.behind(root, cfg)
         hand_off = drift._hand_off(root)

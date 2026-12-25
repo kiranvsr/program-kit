@@ -23,6 +23,7 @@ from typing import Callable
 
 sys.dont_write_bytecode = True  # before any kit import: running pk must never leave bytecode in the project
 
+import control  # noqa: E402
 from common import KitError, Refusal, ensure_gitignore, find_root, git, primary_branch_problem, read_yaml  # noqa: E402
 
 KIT_DIR = Path(__file__).resolve().parent.parent
@@ -37,7 +38,7 @@ COMMAND_MODULES: tuple[str, ...] = ("status", "rulings", "register", "briefs", "
                                     "stale", "fetch", "gate", "worktree", "handoff", "change", "manifest",
                                     "cost", "tracker", "land", "fingerprint", "dashboard", "drift", "precheck",
                                     "hook", "research", "remote", "lock", "feedback", "progress", "scan",
-                                    "sweep", "adopt", "review", "ext", "lessons")
+                                    "sweep", "adopt", "review", "ext", "lessons", "agents", "takeover")
 
 COMMANDS: dict[str, Callable[[argparse.Namespace], int]] = {}
 CONFIGURERS: dict[str, tuple[str, Callable[[argparse.ArgumentParser], None] | None]] = {}
@@ -89,6 +90,7 @@ def main(argv: list[str] | None = None) -> int:
             raise KitError("no command given (try: pk init)")
         if extensions is not None and args.command in extensions.commands:
             return ext.run_command(extensions, args)
+        control.guard(args)  # 0.16.0: one controller at a time, once somebody ran `pk takeover`
         return COMMANDS[args.command](args)
     except KitError as exc:
         line = "error: " + " ".join(str(exc).split())

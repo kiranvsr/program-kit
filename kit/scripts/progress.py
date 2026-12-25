@@ -22,7 +22,8 @@ REPLACES current-state text, never appends to it, in the `docs` and the hand-wri
 `--item "HEADING#N=TEXT"` (numbered item N under the heading), `--list "HEADING=FILE"` (the numbered list under it)
 and `--history TEXT` (one dated line at the top of the list under `history: {doc, heading}`). Each target must
 exist exactly once; every edit is made in memory first, so a refusal writes nothing. Every `Latest ruling R<n>
-(next R<n+1>)` phrase follows `program/rulings.md`. Then `pk handoff update` and `pk handoff check`, `pk dashboard OUT`
+(next R<n+1>)` phrase follows `program/rulings.md`, and (0.16.0) every `next follow-up F-<n>` phrase outside a dated
+history line follows the controller state. Then `pk handoff update` and `pk handoff check`, `pk dashboard OUT`
 with `--dashboard OUT`, the `scan` argv lists (run in a temporary directory holding copies of the files it would
 commit; `{dir}` and `{root}` in an argument are replaced, and a program named with a slash is the repository's), and
 with `--commit MSG [--trailer LINE]` one commit, on main, of exactly the docs and the bookkeeping files that
@@ -240,6 +241,8 @@ NOT_SET_UP = ("pk progress needs the progress section of program/checks.yaml: do
 HEADING = re.compile(r"^(#{1,6})[ \t]+(.*?)[ \t]*#*[ \t]*$")
 NUMBERED = re.compile(r"^(\d+)\.[ \t]")
 PHRASE = re.compile(r"Latest ruling R\d+ \(next R\d+\)")
+FOLLOWUP_PHRASE = re.compile(r"\b([Nn]ext follow-up) F-(\d{4,})\b")  # 0.16.0
+DATED = re.compile(r"\s*- \d{4}-\d{2}-\d{2}\b")  # a line of the history
 
 
 class _Doc:
@@ -427,6 +430,28 @@ def _latest_ruling(root: Path, docs: list["_Doc"]) -> list[str]:
     return done
 
 
+def next_followup(root: Path) -> str:
+    """The id the next follow-up will get."""
+    import ctlstate
+
+    return f"F-{ctlstate.load(root)['followups_issued'] + 1:04d}"
+
+
+def _next_followup(root: Path, docs: list["_Doc"]) -> list[str]:
+    """Bring every `next follow-up F-<n>` phrase up to date (0.16.0); a dated history line keeps what it said."""
+    done, wanted = [], next_followup(root)
+    for doc in docs:
+        for number in doc.editable():
+            line = doc.lines[number]
+            if DATED.match(line):
+                continue
+            new = FOLLOWUP_PHRASE.sub(lambda found: f"{found.group(1)} {wanted}", line)
+            if new != line:
+                doc.lines[number] = new
+                done.append(f"{doc.rel}: next follow-up {wanted}")
+    return done
+
+
 def _changed(root: Path, paths) -> list[str]:
     """The paths among `paths` whose working-tree content differs from HEAD (untracked ones included)."""
     if not paths:
@@ -507,6 +532,7 @@ def run_pass(root: Path, rows=(), bullets=(), items=(), lists=(), history=None, 
     if history is not None:
         report.append(_history_line(docs, cfg, history))
     report += _latest_ruling(root, docs)
+    report += _next_followup(root, docs)
     edited = [doc for doc in docs if doc.text() != doc.original]
     if commit is not None:  # before any write: a commit that would leave D7 drifting is refused up front
         will = {doc.rel for doc in edited} | set(_changed(root, list(BOOKKEEPING)))

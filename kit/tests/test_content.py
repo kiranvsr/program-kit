@@ -391,12 +391,13 @@ READING = {
 }
 # What the same roles had to read in 0.2.0: three rule files (14.1 KB) and, for the controller, all four briefs,
 # the start and execute playbooks and the hand-off playbook. The 0.3.0 sets must stay under these, except as noted.
-READING_0_2_KB = {"Controller or successor": 58.0, "Implementer, full or standard tier": 20.1,
+READING_0_2_KB = {"Controller or successor": 58.5, "Implementer, full or standard tier": 20.1,
                   "Implementer, light tier": 19.6, "QA": 22.1, "Spec QA": 17.9}
-# The controller's ceiling is 58.0, not the 54.7 of 0.2.0: 0.8.0 raised it by 1 KB for the lessons register, the gate
+# The controller's ceiling is 58.5, not the 54.7 of 0.2.0: 0.8.0 raised it by 1 KB for the lessons register, the gate
 # outcome classes and blind spec QA, which the controller reads in its brief and the execute playbook. 0.9.0 raised it
 # to 56.3 for the affected-only test step and gate trains, one line of the execute playbook's gate step.
 # 0.15.0 raised it to 58.0 for early review and stacked tasks: rule C1 and one line each in the execute playbook.
+# 0.16.0 raised it to 58.5 for taking control and listing agents: a step of the brief and a line of the playbook.
 # The full or standard implementer's ceiling is 20.1, not 19.6: 0.8.0 added the red-first report line (KF-85).
 # QA's ceiling is 22.1, not the 20.0 of 0.2.0: working rule W12 added a paragraph to part 2, which QA reads (20.5), and
 # 0.8.0 added the resumed-test line to the QA brief (KF-80); 0.15.0 added its early-review step.

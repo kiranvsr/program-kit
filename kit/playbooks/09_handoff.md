@@ -13,7 +13,7 @@ What each role reads at start, and nothing more. Sizes are the kit's files as sh
 
 | Role | Reads at start | Kit files, KB |
 |---|---|---|
-| Controller or successor | `program/HANDOFF.md` (60 KB at most), `kit/rules/RULES.md` whole, `kit/briefs/controller.md`, `kit/playbooks/00_START.md`, `kit/playbooks/08_execute.md`, `program/COMMON.md` | 57.9 |
+| Controller or successor | `program/HANDOFF.md` (60 KB at most), `kit/rules/RULES.md` whole, `kit/briefs/controller.md`, `kit/playbooks/00_START.md`, `kit/playbooks/08_execute.md`, `program/COMMON.md` | 58.4 |
 | Implementer, full or standard tier | `kit/rules/RULES.md` parts 1 to 3, `kit/briefs/implementer.md`, `program/COMMON.md`, the task's definition | 19.7 |
 | Implementer, light tier | `kit/rules/RULES.md` parts 1 and 2, `kit/briefs/implementer.md`, `program/COMMON.md`, the task's definition (the fast-path `BRIEF.md`, or its SPEC and PLAN) | 14.0 |
 | QA | `kit/rules/RULES.md` parts 1 to 3, `kit/briefs/qa.md`, `program/COMMON.md`, the task's definition, the diff file and the stat file | 22.0 |
@@ -25,13 +25,18 @@ Rulings are read by number when something cites one (`program/rulings.md`, `kit/
 
 ## Steps
 
-1. Outgoing controller: finish or park the step you are on. Void any partial evidence by exact path. Leave no dirty worktree, and run `pk worktree finish <ID>` for each merged task.
+1. Outgoing controller: finish or park the step you are on. When you know you are about to stop (a usage limit, a change of account or tool), ask each open agent for a checkpoint first. Void any partial evidence by exact path. Leave no dirty worktree, and run `pk worktree finish <ID>` for each merged task.
 2. Update the maintained sections of `program/HANDOFF.md`: how the program works, current environment setup, any hazard met twice under Known hazards, and under Next steps only the order of what comes next (2 KB at most; the generated Now list says what is in flight). Where the rules live stays one line. The hand-off carries state, not rules and not history: a decision goes in a ruling (`pk record --ruling TEXT`), and a ruling that changes the process changes the playbook or rule file in the same commit. Keep the model mapping in `program/COMMON.md`.
 3. Run `pk handoff update`, then `pk handoff check`. It exits 1 while the generated part is stale, while the file is over its budget (60 KB) or while Next steps is over 2 KB. When over budget: close or tag follow-ups (`pk followups close`, `pk followups tag`), move history into rulings, trim the hand-written sections; if it must be raised meanwhile, `pk record --ruling TEXT --handoff-budget BYTES` does it by a ruling and the hand-off then says so. Commit `program/` only when it exits 0.
 3a. With `progress` in `checks.yaml`, steps 2 and 3 are one call (0.6.0): `pk progress --row NAME=TEXT --bullet KEY=TEXT --item "Next steps#N=TEXT" --list "HEADING=FILE" --history TEXT --commit MSG --trailer LINE`. It replaces current-state text in the docs of `progress.docs` and the hand-written part of the hand-off (a table row by its first cell, a `- **KEY:**` bullet, numbered item N or the whole numbered list under a heading, one dated line at the top of `progress.history`), refuses a target that does not exist and then writes nothing, keeps every `Latest ruling R<n> (next R<n+1>)` phrase current, runs `pk handoff update` and `pk handoff check` (and `pk dashboard OUT` with `--dashboard OUT`), runs the `progress.scan` commands over copies of what it would commit, and commits exactly the docs and the bookkeeping files that changed (hand-off, rulings, costs, controller state, feedback register). It refuses a commit that would leave D7 drifting, naming the doc that still needs its text, and it never pushes. From 0.6.1, with `secret_scan` in `checks.yaml` (KF-55), `pk progress` (when `progress.scan` is unset) and `pk record` scan copies of what they commit and refuse on a finding; before any other commit of program text (a SPEC, a PLAN, a stand-in), run `pk scan staged`.
-4. Run `pk drift`: D3 and D7 must be ok (D7 once `progress` is in `checks.yaml`: the progress docs are not behind a state commit). Give the successor the prompt below, and tell the user who is taking over.
+4. Run `pk drift`: D3 and D7 must be ok (D7 once `progress` is in `checks.yaml`: the progress docs are not behind a state commit). Give the successor the prompt below, and tell the user who is taking over. Last, `pk takeover --release`.
 5. Successor: follow the prompt. Do the state check before anything else. Write your own model mapping into `program/COMMON.md`, and use your own attribution line on commits.
 6. A successor never restarts an accepted task and never resumes an agent whose task has since merged.
+7. When a session ended without steps 1 to 4 (it crashed, ran out of usage or lost its sign-in), its agents ended with it or can no longer be reached. The next controller runs `pk takeover --from <holder>` once the user confirms the old one has stopped, and goes through the report:
+   - an open agent of its own session is resumed with a message; one of another session is replaced: `pk agent show <NAME>` prints what the new agent needs, and `pk agent start <ID> --role <role> --replaces <NAME>` hands over the worktree and the dispatch text. The new agent reads `git status` and `git diff` there before it changes anything;
+   - a command still running is left to finish; read its output where the agent's entry says it is;
+   - a task in flight or a worktree with changes that no agent is listed for is looked at by you first.
+   A controller told `control passed from you` stops at once and tells the user.
 
 ## Successor prompt
 
@@ -45,7 +50,8 @@ rules are in one file.
 
 1. Read program/HANDOFF.md top to bottom, kit/rules/RULES.md (all four parts),
    kit/briefs/controller.md and program/COMMON.md. Read rulings by number only.
-2. Verify the state before you act:
+2. Run pk takeover (with --from <holder> when it names one that has stopped) and settle
+   every open agent, running command and stale note it lists. Then verify the state:
    - git status on main, git branch --no-merged main and pk worktree list; compare
      with HANDOFF. In each worktree run git status --short: a modified or untracked
      evidence record, pointer or claim file is void partial evidence (delete the record

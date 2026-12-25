@@ -36,6 +36,7 @@ import shutil
 import tempfile
 from pathlib import Path
 
+import agents
 import conflicts
 import ctlstate
 import evidence as evidence_module
@@ -554,6 +555,12 @@ def _merge(root: Path, task_id: str, inspected: str | None, round_name: str | No
             lines.append(f"kept logs: removed {removed} file(s) of {task_id}")
     except (OSError, ValueError, KitError) as exc:
         lines.append(f"kept logs: not removed ({gate._show(exc)})")
+    try:  # 0.16.0: nobody works on a merged task, so its listed agents end here
+        finished = agents.end_task(root, task_id)
+        if finished:
+            lines.append(f"agents ended: {', '.join(finished)}")
+    except KitError as exc:
+        lines.append(f"agents: not ended ({gate._show(exc)})")
     wrote = ["program/HANDOFF.md", ctlstate.STATE_FILE, "program/costs.jsonl", "program/rulings.md",
              "program/lessons.jsonl"]
     problems = []

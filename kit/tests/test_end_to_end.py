@@ -240,6 +240,18 @@ class EndToEndTests(unittest.TestCase):
         project.prepare()
         repo, wt = project.repo, project.worktree
 
+        # 0.16.0: the whole loop below runs under a controller's claim, with its implementer listed. Whoever does not
+        # hold the claim changes nothing.
+        stranger = {**project.env, "PK_CONTROLLER": "stranger"}
+        for env in (project.env, project.gate_env):
+            env["PK_CONTROLLER"] = "example"
+        self.assertIn("Control: you (example)", project.pk("takeover").stdout)
+        agent = project.pk("agent", "start", TASK, "--role", "implementer").stdout.splitlines()[0]
+        project.pk("agent", "checkpoint", agent, "--done", "built and evidenced", "--next", "hand back", cwd=wt)
+        self.assertIn("next: hand back", project.pk("takeover", "--show").stdout)
+        self.assertIn("example controls this program", project.pk("record", "--ruling", "x", expect=1, env=stranger).stderr)
+        self.assertEqual(project.git("status", "--porcelain"), "")
+
         # Hand-back gate, from the main checkout: the last line is the only OK line.
         gate = project.pk("gate", "handback", TASK, "--branch", BRANCH, env=project.gate_env)
         lines = gate.stdout.splitlines()
@@ -372,6 +384,7 @@ class EndToEndTests(unittest.TestCase):
         self.assertTrue(MERGE_OK.match(landed[0]), landed)
         self.assertLess(len(landed), 10)
         self.assertIn(f"claims: {GATE} rewritten", landed)
+        self.assertIn(f"agents ended: {agent}", landed)
         self.assertEqual(project.git("status", "--porcelain"), "")
         self.assertEqual(project.git("log", "-1", "--format=%s"),
                          f"chore(program): {TASK} merged (full tier); hand-off and claims")

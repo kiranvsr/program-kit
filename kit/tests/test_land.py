@@ -23,6 +23,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import agents
 import evidence
 import gate
 import handoff
@@ -1066,6 +1067,14 @@ class LightMergeTests(LandBase):
         self.assertEqual(status.validate(self.root), [])
         self.assertEqual(self.pk("worktree", "finish", TASK)[0], 0)
         self.assertEqual(status.validate(self.root), [])  # the audit of merged outlives the branch
+
+    def test_a_merge_ends_the_listed_agents_of_the_task(self):
+        name = agents.start(self.root, TASK, "implementer")["name"]
+        other = agents.start(self.root, T2, "qa")["name"]
+        code, out, err = self.pk("merge", TASK, "--inspected", self.tip)
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertIn(f"agents ended: {name}", out.splitlines())
+        self.assertEqual([entry["name"] for entry in agents.open_entries(self.root)], [other])
 
     def test_a_light_task_somebody_called_done_does_not_land(self):
         self.typed_done(self.wt, TASK, tier="light")
