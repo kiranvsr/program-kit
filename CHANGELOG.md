@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.16.1
+
+A fix release for tasks written as a short brief. A task whose only definition is a brief, with no full specification, is meant to be dispatched on the fast path, which `--fast` turns on. When a standard-tier or light-tier dispatch left out `--fast`, the kit accepted it. The work was then built and reviewed, and only the hand-back gate refused it, because without the fast path the gate wants a specification, a plan and a specification review. The fast path could not be added afterwards, so the only ways on were to edit the status record by hand or to write those documents for finished work.
+
+**Caught before any work starts**
+
+- **The dispatch is refused.** `pk status set <ID> in_progress --tier standard` (or `--tier light`) without `--fast` is now refused when the task has a brief and no specification. The message says why and gives the command to dispatch it on the fast path. This holds whatever the brief says about its tier, or when it says nothing. A task with a specification dispatches as before.
+
+**A way on after dispatch**
+
+- **The fast path by a ruling.** `pk status tier <ID> <standard|light> --fast --ruling R<n>` puts a task that was already dispatched onto the fast path, keeping its status. The controller alone runs it, and only when the task could have been dispatched that way: it is not finished and not already on the fast path, it has a brief and no specification, the tier is standard or light, and the brief passes the same checks as a fast dispatch. The task's history records the change, its ruling and the reason, and `pk status validate` accepts the result. The command then prints what to commit and how the task branch takes the new record.
+
+### Upgrading from 0.16.0
+
+`sh install.sh /path/to/your-repo --upgrade`. Nothing in `program/` has to change. A dispatch script that sets a brief-only task to standard or light without `--fast` is now refused; add `--fast` and the ruling.
+
 ## 0.16.0
 
 Take over from any session. An agent tool keeps a controller's agents inside the session that started them. When that session crashes, reaches a usage limit or loses its sign-in, the next one cannot reach those agents and does not know how far they got, so work is repeated or two agents end up in the same files. The kit now keeps that knowledge outside the session: which agents are running, what each has finished and what comes next, and who controls the program. A new session, another account or another tool can go on from there. Nothing is refused until somebody takes control with the new command, and a program that does not use it works as in 0.15.0.
