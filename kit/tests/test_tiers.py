@@ -144,6 +144,42 @@ class TierStatusTests(unittest.TestCase):
         spec.write_text("# Spec\n")  # a task with its SPEC is a full-tier task with a stray brief: allowed
         self.assertEqual(status.transition(self.root, TID, "in_progress", "controller")["tier"], "full")
 
+    def test_a_lower_dispatch_over_a_fast_brief_without_a_spec_needs_fast(self):
+        # a standard dispatch of a BRIEF-only task that lost its --fast passed, and its gate wanted a SPEC after the work
+        self.checks(full_paths=["auth/"], light_paths=["web/"], light_ruling="R1")
+        ruling = self.ruling()
+        other = "P1-M01-S01-T02"
+        self.brief(BRIEF.replace("Tier: standard\n\n", ""))  # refused whatever its Tier: line says, or without one
+        for tier in ("standard", "light"):
+            self.refused(rf"{TID}: program/tasks/{TID}/BRIEF.md is a fast-path brief and the task has no SPEC.md, so "
+                         rf"a {tier}-tier dispatch without --fast would fail its gate; dispatch with: pk status set "
+                         rf"{TID} in_progress --role controller --tier {tier} --fast --ruling R<n> \(or write the "
+                         r"SPEC, PLAN and spec-QA review\)", TID, "in_progress", "controller", tier=tier)
+        self.refused(rf"--tier standard --fast --ruling {ruling} ", TID, "in_progress", "controller", tier="standard",
+                     ruling=ruling)  # the ruling it was given goes into the command
+        code, out, err = run_cli("status", self.root, "status", "set", TID, "in_progress", "--role", "controller",
+                                 "--tier", "standard")
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("--tier standard --fast --ruling R<n>", err)
+        self.brief()
+        record = status.transition(self.root, TID, "in_progress", "controller", tier="standard", fast=True,
+                                   ruling=ruling)
+        self.assertEqual((record["tier"], record["fast"]), ("standard", True))
+        self.brief(LIGHT_BRIEF, task_id=other)
+        record = status.transition(self.root, other, "in_progress", "controller", tier="light", fast=True,
+                                   ruling=ruling)
+        self.assertEqual((record["tier"], record["fast"]), ("light", True))
+        self.assertEqual(status.validate(self.root), [])
+
+    def test_a_lower_dispatch_of_a_task_with_its_spec_needs_no_fast(self):
+        self.checks(full_paths=["auth/"])
+        self.brief()
+        (self.root / "program" / "tasks" / TID / "SPEC.md").write_text("# Spec\n")
+        record = status.transition(self.root, TID, "in_progress", "controller", tier="standard")
+        self.assertEqual((record["tier"], record["fast"]), ("standard", False))
+        self.assertEqual(status.transition(self.root, "P1-M01-S01-T02", "in_progress", "controller",
+                                           tier="standard")["tier"], "standard")  # no brief at all: as before
+
     def test_a_fast_dispatch_names_every_section_its_brief_lacks_before_anything_is_written(self):
         # KF-24 (0.5.5): the program's AH-0069 lost a gate run to a brief without `## Assumptions checked`
         self.checks(full_paths=["auth/"])
@@ -426,6 +462,79 @@ class TierStatusTests(unittest.TestCase):
             status.set_tier(self.root, TID, "full", ruling)
         record = status.set_tier(self.root, TID, "full", ruling, spec=True)
         self.assertEqual((record["tier"], record["fast"]), ("full", False))
+
+    def dispatched_without_fast(self, tier="standard"):
+        """A task dispatched at `tier` without --fast whose only definition is a fast brief (written after it): the
+        case a lost --fast leaves behind; the ruling."""
+        self.checks(full_paths=["auth/"], light_paths=["web/"], light_ruling="R1")
+        ruling = self.ruling()
+        status.transition(self.root, TID, "in_progress", "controller", tier=tier)
+        self.brief()
+        return ruling
+
+    def tier_refused(self, pattern, *args, **kwargs):
+        path = self.root / "program" / "status" / f"{TID}.json"
+        before = path.read_bytes() if path.exists() else None
+        with self.assertRaisesRegex(KitError, pattern):
+            status.set_tier(self.root, TID, *args, **kwargs)
+        self.assertEqual(path.read_bytes() if path.exists() else None, before, "a refusal wrote the record")
+
+    def test_a_dispatched_brief_only_task_enters_the_fast_path_by_a_ruling(self):
+        ruling = self.dispatched_without_fast()
+        record = status.set_tier(self.root, TID, "standard", ruling, fast=True)
+        self.assertEqual((record["status"], record["tier"], record["fast"], record["ruling"]),
+                         ("in_progress", "standard", True, ruling))
+        self.assertEqual(read_json(self.root / "program" / "status" / f"{TID}.json"), record)
+        self.assertEqual(len(record["history"]), 2)
+        entry = record["history"][-1]
+        self.assertEqual({key: entry[key] for key in ("status", "role", "tier", "ruling")},
+                         {"status": "in_progress", "role": "controller", "tier": "standard", "ruling": ruling})
+        self.assertIn("fast path", entry["reason"])
+        self.assertEqual(status.validate(self.root), [])
+
+    def test_a_dispatched_task_enters_the_fast_path_from_the_command_line(self):
+        ruling = self.dispatched_without_fast()
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "dispatch")
+        code, out, err = run_cli("status", self.root, "status", "tier", TID, "standard", "--fast", "--ruling", ruling)
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(out.splitlines()[0], f"{TID}: tier standard, fast path by {ruling}")
+        self.assertIn(f"git checkout --theirs program/status/{TID}.json", out)
+        self.assertTrue(status.read(self.root, TID)["fast"])
+        code, out, err = run_cli("status", self.root, "status", "tier", TID, "standard", "--fast", "--spec",
+                                 "--ruling", ruling)
+        self.assertEqual(code, 1)
+        self.assertIn("--fast and --spec", err)
+
+    def test_entering_the_fast_path_after_dispatch_is_refused_unless_it_could_have_been_dispatched_so(self):
+        ruling = self.dispatched_without_fast()
+        self.tier_refused("--fast and --spec", "standard", ruling, fast=True, spec=True)
+        self.tier_refused("only the controller", "standard", ruling, role="implementer", fast=True)
+        self.tier_refused("never available for the full tier", "full", ruling, fast=True)
+        self.brief(brief(tier="light"))  # the gate refuses a brief whose Tier: line is not the record's
+        self.tier_refused("says Tier: light, the dispatch says standard", "standard", ruling, fast=True)
+        self.brief(BRIEF.replace("## Assumptions checked", "## Notes"))
+        self.tier_refused(r"lacks the section\(s\) ## Assumptions checked", "standard", ruling, fast=True)
+        self.brief()
+        spec = self.root / "program" / "tasks" / TID / "SPEC.md"
+        spec.write_text("# Spec\n")
+        self.tier_refused("has a SPEC.md", "standard", ruling, fast=True)
+        spec.unlink()
+        (self.root / "program" / "tasks" / TID / "BRIEF.md").unlink()
+        self.tier_refused(f"needs program/tasks/{TID}/BRIEF.md", "standard", ruling, fast=True)
+        self.brief()
+        status.set_tier(self.root, TID, "standard", ruling, fast=True)
+        self.tier_refused("already on the fast path", "standard", ruling, fast=True)
+        self.tier_refused("already on the fast path", "light", ruling, fast=True)
+
+    def test_a_task_not_dispatched_or_finished_never_enters_the_fast_path(self):
+        self.checks(full_paths=["auth/"])
+        ruling = self.ruling()
+        self.brief()
+        status.transition(self.root, TID, "blocked", "controller", blocked_by=["x"])
+        self.tier_refused("not dispatched", "standard", ruling, fast=True)
+        write_json(self.root / "program" / "status" / f"{TID}.json", status_record(TID, "done", tier="standard"))
+        self.tier_refused("done and that is terminal", "standard", ruling, fast=True)
 
     def test_the_command_line_sets_and_changes_the_tier(self):
         self.checks(full_paths=["auth/"])

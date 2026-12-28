@@ -435,6 +435,26 @@ def _full_without_spec(root: Path, task_id: str) -> None:
                    "PLAN and spec-QA review for the full tier)")
 
 
+def _brief_only(root: Path, task_id: str) -> bool:
+    """Whether the task's definition is a fast-path brief alone: `BRIEF.md` in its folder and no `SPEC.md`."""
+    folder = Path(root) / "program" / "tasks" / task_id
+    return (folder / "BRIEF.md").is_file() and not (folder / "SPEC.md").exists()
+
+
+def _lower_without_fast(root: Path, task_id: str, tier: str, ruling: str) -> None:
+    """Refuse a standard- or light-tier dispatch without `--fast` of a task whose definition is a brief alone (0.16.1).
+
+    Its gate needs SPEC, PLAN and a spec-QA review, so it would refuse only after the work; and the fast path is set
+    at dispatch. Unlike `_full_without_spec` it holds whatever the brief's `Tier:` line says, or without one.
+    """
+    if not _brief_only(root, task_id):
+        return
+    raise KitError(f"{task_id}: program/tasks/{task_id}/BRIEF.md is a fast-path brief and the task has no SPEC.md, so "
+                   f"a {tier}-tier dispatch without --fast would fail its gate; dispatch with: pk status set {task_id} "
+                   f"in_progress --role controller --tier {tier} --fast --ruling {ruling or 'R<n>'} (or write the "
+                   "SPEC, PLAN and spec-QA review)")
+
+
 def _brief_problem(root: Path, task_id: str, tier: str, ruling: str) -> None:
     """Refuse (KitError) a fast-path dispatch whose `program/tasks/<ID>/BRIEF.md` the gate would refuse (0.5.5, KF-24).
 
@@ -638,7 +658,8 @@ def transition(root: Path, task_id: str, to: str, role: str, note: str = "",
     if tier is not None or fast or ruling:
         if to != "in_progress" or dispatched:
             raise KitError(f"{task_id}: the tier and the fast path are set at dispatch (the first move to "
-                           f"in_progress); change the tier with: pk status tier {task_id} <tier> --ruling R<n>")
+                           f"in_progress); change the tier with: pk status tier {task_id} <tier> --ruling R<n> "
+                           "(add --fast to put a dispatched task whose definition is its BRIEF.md on the fast path)")
         if fast and tier is None:
             raise KitError(_fast_without_tier(root, task_id))
         _tier_problem(root, task_id, tier or "full", fast, ruling)
@@ -647,6 +668,8 @@ def transition(root: Path, task_id: str, to: str, role: str, note: str = "",
             _dispatch_paths_problem(root, task_id, tier)
     if to == "in_progress" and not dispatched and not fast and (tier or "full") == "full":
         _full_without_spec(root, task_id)
+    elif to == "in_progress" and not dispatched and not fast:
+        _lower_without_fast(root, task_id, tier, ruling)
     if dispatched or to != "in_progress":
         tier, fast, ruling = tier_of(record), is_fast(record), record.get("ruling", "")
     else:
@@ -802,23 +825,29 @@ def _reopen_adopted(root: Path, task_id: str, record: dict, reason: str, role: s
     return updated
 
 
-def set_tier(root: Path, task_id: str, tier: str, ruling: str, role: str = "controller", spec: bool = False) -> dict:
+def set_tier(root: Path, task_id: str, tier: str, ruling: str, role: str = "controller", spec: bool = False,
+             fast: bool = False) -> dict:
     """Change a dispatched task's tier on main; needs a ruling. Returns the new record.
 
     Refused for a terminal task, for any role but the controller, off main (the gates read main), without an
     existing ruling, for a tier the program has not switched on, and for a fast-path task raised to full
     unless `spec` says its SPEC, PLAN and spec-QA review now exist (the gates then require them).
+    `fast` (0.16.1) puts a dispatched task on the fast path instead (`_enter_fast`).
     """
     root = Path(root)
     _check_id(task_id)
     if role != "controller":
         raise KitError(f"{task_id}: only the controller changes a tier, by a ruling")
+    if fast and spec:
+        raise KitError(f"{task_id}: --fast and --spec together: --fast enters the fast path and --spec leaves it")
     path = _record_path(root, task_id)
     if not path.exists():
         raise KitError(f"{task_id}: no status record yet; the tier is set at dispatch (pk status set ... --tier)")
     record = read(root, task_id)
     if record["status"] in TERMINAL:
         raise KitError(f"{task_id} is {record['status']} and that is terminal")
+    if fast:
+        return _enter_fast(root, task_id, record, tier, ruling, role)
     _on_main(root, f"{task_id}: a tier change")
     _ruling_number(root, ruling, f"{task_id}: a tier change")
     fast = is_fast(record) and not spec
@@ -831,6 +860,43 @@ def set_tier(root: Path, task_id: str, tier: str, ruling: str, role: str = "cont
     updated = dict(record, role=role, updated_at=now, tier=tier, fast=fast, ruling=ruling,
                    history=[*record["history"], {"status": record["status"], "role": role, "at": now,
                                                  "tier": tier, "ruling": ruling}])
+    write_json(_record_path(root, task_id), updated)
+    return updated
+
+
+def _enter_fast(root: Path, task_id: str, record: dict, tier: str, ruling: str, role: str) -> dict:
+    """Put a dispatched task on the fast path at `tier` by `ruling` (0.16.1); returns the new record.
+
+    For a task dispatched without `--fast` whose definition is its brief alone: its gate would want SPEC, PLAN and a
+    spec-QA review. Allowed only when the task could have been dispatched so: dispatched, not already fast, a standard
+    or light target, BRIEF.md and no SPEC.md, and the checks of a fast dispatch (`_tier_problem`, `_brief_problem`,
+    `_dispatch_paths_problem`). The status stays; an entry with the tier, the ruling and the reason is appended.
+    """
+    if not any(entry["status"] == "in_progress" for entry in record["history"]):
+        raise KitError(f"{task_id}: not dispatched yet; the fast path is set at dispatch: pk status set {task_id} "
+                       "in_progress --role controller --tier <standard|light> --fast --ruling R<n>")
+    if is_fast(record):
+        raise KitError(f"{task_id}: already on the fast path (tier {tier_of(record)}); change its tier with: "
+                       f"pk status tier {task_id} <tier> --ruling R<n>")
+    if tier not in ("standard", "light"):
+        raise KitError(f"{task_id}: the fast path is never available for the full tier; --fast needs standard or light")
+    folder = f"program/tasks/{task_id}"
+    if (Path(root) / folder / "SPEC.md").exists():
+        raise KitError(f"{task_id}: {folder} has a SPEC.md, so the task is defined by its SPEC, PLAN and spec-QA "
+                       "review and its gate reads those; the fast path is for a task defined by its BRIEF.md alone")
+    if not (Path(root) / folder / "BRIEF.md").is_file():
+        raise KitError(f"{task_id}: the fast path needs {folder}/BRIEF.md: write it from "
+                       "kit/templates/task_FAST_BRIEF.md first (it goes to main with this change)")
+    _on_main(root, f"{task_id}: a tier change")
+    _tier_problem(root, task_id, tier, True, ruling)
+    _brief_problem(root, task_id, tier, ruling)
+    _dispatch_paths_problem(root, task_id, tier)
+    now = utc_now()
+    entry = {"status": record["status"], "role": role, "at": now, "tier": tier, "ruling": ruling,
+             "reason": f"moved onto the fast path after dispatch, at tier {tier}: its definition is "
+                       f"{folder}/BRIEF.md and it has no SPEC.md"}
+    updated = dict(record, role=role, updated_at=now, tier=tier, fast=True, ruling=ruling,
+                   history=[*record["history"], entry])
     write_json(_record_path(root, task_id), updated)
     return updated
 
@@ -979,6 +1045,11 @@ TIER_NEXT = ("next: change the `Tier:` line of program/tasks/{task}/SPEC.md (or 
              "into it in its worktree; when program/status/{task}.json conflicts, take main's record (git checkout "
              "--theirs program/status/{task}.json, then git add it and commit the merge): the task is in_progress "
              "again at tier {tier}, and it goes through that tier's hand-back gate and review from the start")
+FAST_NEXT = ("next: commit program/tasks/{task}/BRIEF.md (its `Tier:` and `Ruling:` lines say {tier} and {ruling}) "
+             "with program/status/{task}.json on main, as one commit. If the task already has a branch, merge main "
+             "into it in its worktree; when program/status/{task}.json conflicts, take main's record (git checkout "
+             "--theirs program/status/{task}.json, then git add it and commit the merge): the task's gate then reads "
+             "its brief on main in place of SPEC, PLAN and the spec-QA review")
 
 
 def _root() -> Path:
@@ -999,10 +1070,12 @@ def cmd_status(args: argparse.Namespace) -> int:
         print("\n".join([f"{record['task_id']}: {record['status']} (reopened by {record['role']}: {record['note']})",
                          *said]))
     elif action == "tier":
-        record = set_tier(_root(), args.task_id, args.tier, args.ruling, role=args.role, spec=args.spec)
+        record = set_tier(_root(), args.task_id, args.tier, args.ruling, role=args.role, spec=args.spec,
+                          fast=args.fast)
         print(f"{record['task_id']}: tier {record['tier']}{', fast path' if record['fast'] else ''} "
               f"by {record['ruling']}")
-        print(TIER_NEXT.format(task=record["task_id"], tier=record["tier"]))
+        print((FAST_NEXT if args.fast else TIER_NEXT).format(task=record["task_id"], tier=record["tier"],
+                                                             ruling=record["ruling"]))
     elif action == "show":
         print(json.dumps(read(_root(), args.task_id), indent=2))
     elif action == "list":
@@ -1043,7 +1116,8 @@ def _configure(parser: argparse.ArgumentParser) -> None:
     setter.add_argument("--tier", choices=TIERS, help="at dispatch: the verification tier (default full)")
     setter.add_argument("--fast", action="store_true",
                         help="at dispatch: the fast path (BRIEF.md and a ruling replace SPEC, PLAN and spec QA); "
-                             "needs --tier standard or --tier light (without --tier it is refused, never full)")
+                             "needs --tier standard or --tier light (without --tier it is refused, never full); "
+                             "after dispatch: pk status tier <ID> <tier> --fast --ruling R<n>")
     setter.add_argument("--ruling", default="", metavar="R<n>", help="at dispatch: the ruling that allows the "
                                                                    "fast path or the lower tier")
     setter.add_argument("--inspected", default="", metavar="SHA",
@@ -1055,13 +1129,18 @@ def _configure(parser: argparse.ArgumentParser) -> None:
     reopener.add_argument("--role", default="controller", help="controller or qa (default controller)")
     reopener.add_argument("--reject", action="store_true",
                           help="QA rejects the accepted work: back to in_progress for the implementer")
-    changer = actions.add_parser("tier", help="change a dispatched task's tier on main, by a ruling")
+    changer = actions.add_parser("tier", help="change a dispatched task's tier on main, or put it on the fast "
+                                               "path, by a ruling")
     changer.add_argument("task_id")
     changer.add_argument("tier", choices=TIERS)
     changer.add_argument("--ruling", required=True, metavar="R<n>")
     changer.add_argument("--role", default="controller", help="only the controller changes a tier")
     changer.add_argument("--spec", action="store_true",
                          help="leave the fast path: the task now has SPEC, PLAN and a spec-QA review on main")
+    changer.add_argument("--fast", action="store_true",
+                         help="enter the fast path after dispatch (tier standard or light): for a task defined by its "
+                              "BRIEF.md alone, with no SPEC.md, dispatched without --fast; the brief must pass the "
+                              "checks of a fast dispatch")
     actions.add_parser("show", help="print one record").add_argument("task_id")
     actions.add_parser("list", help="one line per task")
     ready = actions.add_parser("ready", help="not-started tasks whose dependencies are done or merged (ready) or "
