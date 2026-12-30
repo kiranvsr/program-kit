@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.16.2
+
+A fix release that makes the everyday checks faster on a large programme. The check that tells you whether documents, approvals and progress notes still agree had grown slower with every finished task, until it took more than a minute. It now does the same work once instead of once per task. Every check is still made, and every answer is the same.
+
+**Faster checks**
+
+- **`pk drift` and `pk status validate` no longer slow down with every finished task.** They read the rulings log and the project's history once for all tasks. Before, they read both again for each one.
+- **A long list of worktrees is read faster.** Commands that report on every worktree, such as `pk drift`, `pk handoff check` and `pk worktree list`, now ask several of them at the same time.
+
+### Upgrading from 0.16.1
+
+`sh install.sh /path/to/your-repo --upgrade`. Nothing in `program/` has to change, and there is no new setting. Upgrade when no gate is running.
+
 ## 0.16.1
 
 A fix release for tasks written as a short brief. A task whose only definition is a brief, with no full specification, is meant to be dispatched on the fast path, which `--fast` turns on. When a standard-tier or light-tier dispatch left out `--fast`, the kit accepted it. The work was then built and reviewed, and only the hand-back gate refused it, because without the fast path the gate wants a specification, a plan and a specification review. The fast path could not be added afterwards, so the only ways on were to edit the status record by hand or to write those documents for finished work.
