@@ -4,6 +4,7 @@ import io
 import shutil
 import subprocess
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -110,6 +111,34 @@ class WorktreeTests(unittest.TestCase):
         self.assertIs(found[T2.lower()]["dirty"], False)
         self.assertEqual(found[self.root.name]["branch"], "main")  # the main checkout is listed too
         self.assertEqual(other.name, T2.lower())
+
+    def test_list_all_asks_several_worktrees_at_once_and_keeps_their_order(self):
+        for tid in (T1, T2):
+            worktree.new(self.root, tid)
+        real, together = worktree.git, threading.Barrier(3, timeout=20)
+
+        def waiting(root, *args):
+            if args[0] == "status":
+                together.wait()  # passes only when all three are asked at the same time
+            return real(root, *args)
+
+        with mock.patch("worktree.git", waiting):
+            found = worktree.list_all(self.root)
+        self.assertEqual([Path(item["path"]).name for item in found], [self.root.name, T1.lower(), T2.lower()])
+        self.assertEqual([item["dirty"] for item in found], [False, False, False])
+
+    def test_list_all_reports_the_first_worktree_git_cannot_read(self):
+        for tid in (T1, T2):
+            worktree.new(self.root, tid)
+        real = worktree.git
+
+        def failing(root, *args):
+            if args[0] == "status" and Path(root) != self.root:
+                raise KitError(f"git status failed in {Path(root).name}")
+            return real(root, *args)
+
+        with mock.patch("worktree.git", failing), self.assertRaisesRegex(KitError, T1.lower()):
+            worktree.list_all(self.root)
 
     def test_list_all_with_a_deleted_worktree_directory(self):
         path = worktree.new(self.root, T1)

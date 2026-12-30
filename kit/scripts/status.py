@@ -539,7 +539,16 @@ def _full_tier(root: Path, task_id: str) -> bool:
     return isinstance(record, dict) and record.get("tier") == "full"
 
 
-def _acceptance_problem(root: Path, task_id: str, full: bool | None = None) -> str | None:
+def _history(root: Path) -> frozenset[str]:
+    """Every commit HEAD contains, HEAD included, from one git call (0.16.2); empty when git cannot list them."""
+    try:
+        return frozenset(git(root, "rev-list", "HEAD").split())
+    except KitError:
+        return frozenset()
+
+
+def _acceptance_problem(root: Path, task_id: str, full: bool | None = None,
+                        history: frozenset[str] = frozenset()) -> str | None:
     """Why the task's evidence does not accept it, or None.
 
     None only when the task's pointer names a latest acceptance and a latest results record, both present
@@ -554,6 +563,9 @@ def _acceptance_problem(root: Path, task_id: str, full: bool | None = None) -> s
     acceptance must list the commands QA re-ran and at least FULL_PLANTED planted bugs of QA's own. That is
     what separates the full tier's review from the standard tier's in the record, and it is a statement in
     an immutable record, as `--inspected` is: the script checks that it was made, not that it is true.
+
+    `history` (0.16.2) is `_history(root)` when the caller judges many tasks: a `head` in it is an ancestor of HEAD
+    without asking git again. A `head` that is not in it is still put to git, so it only ever saves a call.
     """
     try:
         index = {"tasks": {task_id: store.read_pointer(root, task_id)}}
@@ -592,8 +604,8 @@ def _acceptance_problem(root: Path, task_id: str, full: bool | None = None) -> s
             return (f"{task_id}: {label}: source_commit is {bound['source_commit']!r}, not {record['head']}, "
                     f"the head {results['path']} names, nor a later commit that adds only the task's own late "
                     f"files: {late}")
-    code, _ = run_argv(["git", "-C", str(root), "merge-base", "--is-ancestor", record["head"], "HEAD"], Path(root))
-    if code != 0:
+    if record["head"] not in history and run_argv(["git", "-C", str(root), "merge-base", "--is-ancestor",
+                                                   record["head"], "HEAD"], Path(root))[0] != 0:
         return f"{task_id}: {results['path']}: head {record['head']} is not an ancestor of HEAD"
     uncovered = evidence_module.coverage_problem(root, task_id, results, record)
     if uncovered:
@@ -907,6 +919,8 @@ def validate(root: Path) -> list[str]:
     folder = root / "program" / "status"
     problems: list[str] = []
     imported = _Imported(root)
+    known = _ruling_numbers(root)
+    history = None  # read at the first done task
     for path in sorted(folder.glob("*.json")) if folder.is_dir() else []:
         name = path.stem
         try:
@@ -933,12 +947,14 @@ def validate(root: Path) -> list[str]:
                 problems.append(f"{name}: evidence file missing: {item}")
         if state == "blocked" and not record["blocked_by"]:
             problems.append(f"{name}: blocked without blocked_by")
-        problems.extend(_tier_history_problems(root, name, record))
+        problems.extend(_tier_history_problems(root, name, record, known))
         if "references" in record or state == ADOPTED:
             problems.extend(imported.problems(name, record))
         if state in ("done", "merged"):
+            if history is None:
+                history = _history(root)
             try:
-                problem = (_acceptance_problem(root, name) if state == "done"
+                problem = (_acceptance_problem(root, name, history=history) if state == "done"
                            else _merged_problem(root, name, record.get("inspected", "")))
             except KitError as exc:
                 problem = f"{name}: {exc}"
@@ -1010,13 +1026,21 @@ class _Imported:
                 if (problem := adoption.reference_problem(self.root, item, commit, roots, f"{name}: reference {number}"))]
 
 
-def _tier_history_problems(root: Path, name: str, record: dict) -> list[str]:
+def _ruling_numbers(root: Path) -> frozenset[int]:
+    """The numbers `program/rulings.md` holds; empty when the log does not read."""
+    try:
+        return frozenset(entry["number"] for entry in rulings_module.read(root))
+    except KitError:
+        return frozenset()
+
+
+def _tier_history_problems(root: Path, name: str, record: dict, known: frozenset[int]) -> list[str]:
     """Why the record's tier is not the tier its own history arrives at (a tier edited by hand), one line each.
 
     The dispatch entry names the tier and every change appends an entry with the new tier and its ruling. A
     record below the full tier, or one whose history names a tier at all, must end on the tier its history
-    last named, and each change must name a ruling that `program/rulings.md` holds. A record written before
-    tiers existed names none and reads as full.
+    last named, and each change must name a ruling that `program/rulings.md` holds (`known`, the numbers in it: the
+    log is read once for all records, 0.16.2). A record written before tiers existed names none and reads as full.
     """
     named = [entry for entry in record["history"] if "tier" in entry]
     tier = tier_of(record)
@@ -1027,10 +1051,6 @@ def _tier_history_problems(root: Path, name: str, record: dict) -> list[str]:
     if named[-1]["tier"] != tier:
         problems.append(f"{name}: tier is {tier} but its history last set {named[-1]['tier']}: a tier changes "
                         f"only through pk status tier {name} <tier> --ruling R<n>, never by hand")
-    try:
-        known = {entry["number"] for entry in rulings_module.read(root)}
-    except KitError:
-        known = set()
     for entry in named[1:]:
         match = _RULING.match(entry.get("ruling", ""))
         if not match or int(match.group(1)) not in known:

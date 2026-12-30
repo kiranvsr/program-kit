@@ -518,6 +518,47 @@ class StatusTests(unittest.TestCase):
         self.assertIn(TID, problems[0])
         self.assertIn("acceptance does not bind the latest results record", problems[0])
 
+    def two_done(self):
+        for tid in ("A-1", "A-2"):
+            self.to_review(tid)
+            status.transition(self.root, tid, "done", "qa", evidence=[self.evidence(tid)])
+
+    def ancestry_calls(self):
+        """(the problems validate reports, how often it asked git about one task's commit)."""
+        real, asked = status.run_argv, []
+
+        def counting(argv, *args, **kwargs):
+            asked.extend(argv[3:4] if "--is-ancestor" in argv else [])
+            return real(argv, *args, **kwargs)
+
+        with mock.patch("status.run_argv", counting):
+            return status.validate(self.root), len(asked)
+
+    def test_validate_reads_the_history_once_for_all_done_tasks(self):
+        self.two_done()
+        self.assertEqual(self.ancestry_calls(), ([], 0))
+
+    def test_validate_reads_the_rulings_once_for_all_records(self):
+        self.two_done()
+        with mock.patch("status.rulings_module.read", wraps=status.rulings_module.read) as read:
+            self.assertEqual(status.validate(self.root), [])
+        self.assertEqual(read.call_count, 1)
+
+    def test_validate_still_reports_a_done_head_the_history_does_not_hold(self):
+        self.two_done()
+        for argv in (("checkout", "-q", "--orphan", "other"), ("commit", "-q", "--allow-empty", "-m", "other")):
+            subprocess.run(["git", *argv], cwd=str(self.root), check=True, capture_output=True)
+        problems, asked = self.ancestry_calls()
+        self.assertEqual(asked, 2)  # git has the last word on each
+        self.assertEqual(len(problems), 2, problems)
+        for problem in problems:
+            self.assertIn(f"head {self.head} is not an ancestor of HEAD", problem)
+
+    def test_validate_asks_git_for_each_task_when_the_history_does_not_read(self):
+        self.two_done()
+        with mock.patch("status._history", return_value=frozenset()):
+            self.assertEqual(self.ancestry_calls(), ([], 2))
+
     def test_validate_reports_shape_problems_without_raising(self):
         folder = self.root / "program" / "status"
         folder.mkdir(parents=True)

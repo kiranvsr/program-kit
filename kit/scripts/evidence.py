@@ -31,6 +31,7 @@ Known limits:
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import os
 import re
@@ -1781,6 +1782,7 @@ def is_gate(task_id) -> bool:
     return isinstance(task_id, str) and GATE_ID.match(task_id) is not None
 
 
+@functools.lru_cache(maxsize=1 << 16)  # the records of a programme name the same few thousand paths again and again
 def derived_output(path: str) -> bool:
     """Whether a hashed input is a derived output that no record may bind (rule 12)."""
     pure = PurePosixPath(path)

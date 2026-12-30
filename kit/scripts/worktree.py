@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import argparse
 import os
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import re
@@ -47,6 +48,7 @@ from common import KitError, PRIMARY_BRANCH, find_root, git, primary_branch_prob
 
 _PROJECT = re.compile(r"[a-z0-9][a-z0-9_-]{2,}\Z")
 DIFF_EXCLUDES = ("program/evidence", "program/status")
+STATUS_WORKERS = 8  # worktrees list_all asks for their state at a time
 
 
 def _is_task(root: Path, task_id) -> bool:
@@ -143,7 +145,8 @@ def list_all(root: Path) -> list[dict]:
     """Every worktree: path, branch (None when detached), head, dirty, missing.
 
     `dirty` is whether `git status --porcelain` shows anything. A worktree whose directory
-    is gone is reported with `dirty: None` and `missing: True`.
+    is gone is reported with `dirty: None` and `missing: True`. The worktrees are asked for their state a few at a
+    time (0.16.2): one after the other took a quarter of a second each.
     """
     found = []
     for entry in _entries(git(root, "worktree", "list", "--porcelain")):
@@ -155,8 +158,13 @@ def list_all(root: Path) -> list[dict]:
         found.append({"path": path,
                       "branch": ref[len("refs/heads/"):] if ref.startswith("refs/heads/") else (ref or None),
                       "head": entry.get("HEAD", ""),
-                      "dirty": None if missing else bool(git(Path(path), "status", "--porcelain")),
-                      "missing": missing})
+                      "dirty": None, "missing": missing})
+    present = [item for item in found if not item["missing"]]
+    if present:
+        with ThreadPoolExecutor(max_workers=min(STATUS_WORKERS, len(present)), thread_name_prefix="pk-tree") as pool:
+            states = pool.map(lambda item: git(Path(item["path"]), "status", "--porcelain"), present)
+            for item, state in zip(present, states):  # in order, so the first failure is the one reported
+                item["dirty"] = bool(state)
     return found
 
 
